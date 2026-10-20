@@ -152,6 +152,13 @@ async function flushSave() {
     setSyncIndicator();
   }
 }
+/** Saves now and reports whether the data actually reached disk. */
+async function commitNow() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (activeSave) await activeSave.catch(() => {});
+  if (localDirty) await flushSave();
+  return !localDirty;
+}
 async function checkpointBeforeReplace() {
   clearTimeout(saveTimer); saveTimer = null;
   if (activeSave) await activeSave.catch(() => {});
@@ -369,7 +376,10 @@ function enrichCommon(food) {
   if (S.enrich[food.id]) return Promise.resolve(applyEnrichment(food));
   if (enrichInFlight.has(food.id)) return enrichInFlight.get(food.id);
   const q = food.name.replace(/\(.*?\)/g, '').replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+  const state = S;
   const p = api.usdaGeneric(q, S.settings.usdaKey).then((cands) => {
+    // Data was imported, restored or pulled meanwhile: this result belongs to the old data.
+    if (S !== state) return food;
     const m = bestUsdaMatch(food, cands);
     const n = {};
     if (m) for (const k of MICRO_KEYS) if (m.n[k] != null && food.n[k] == null) n[k] = m.n[k];
@@ -410,6 +420,9 @@ async function runBackfill() {
   const ids = [...pendingBackfill()].slice(0, 200);
   if (!ids.length) return;
   backfill.running = true;
+  // Tied to the data it started on: an import, restore or pull stops it.
+  const epoch = saveEpoch, state = S;
+  const current = () => epoch === saveEpoch && S === state;
   backfill.done = 0;
   backfill.total = ids.length;
   const byId = new Map();
@@ -421,6 +434,7 @@ async function runBackfill() {
       const entries = byId.get(id) || [];
       try {
         const fresh = await fetchMicros(entries[0].food);
+        if (!current()) return;
         if (fresh) {
           // keep the logged macros; replace everything else with the source's full profile
           const update = (n) => {
@@ -441,6 +455,7 @@ async function runBackfill() {
   };
   await Promise.all([worker(), worker(), worker()]);
   backfill.running = false;
+  if (!current()) return;
   save();
   if (!modalStack.length) render();
 }
@@ -730,7 +745,8 @@ function servingText(food, idx, qty) {
   return `${fmt(qty, qty % 1 ? 2 : 0)} × ${s.label}`;
 }
 const SOURCE_LABEL = { common: 'Common', usda: 'USDA', off: 'Open Food Facts', custom: 'Custom', cnf: 'Health Canada', recipe: 'Recipe' };
-const sourceChip = (src) => `<span class="chip ${src}">${SOURCE_LABEL[src] || src}</span>`;
+// Unknown sources (e.g. from an imported backup) are shown as plain, escaped text.
+const sourceChip = (src) => `<span class="chip ${SOURCE_LABEL[src] ? src : ''}">${esc(SOURCE_LABEL[src] || src)}</span>`;
 
 /* Canadian Nutrient File: name list loaded lazily, nutrients fetched on select */
 let cnfFoods = null;
@@ -752,11 +768,24 @@ async function ensureCnfDetails(food) {
 }
 
 /* online caches */
+// Session caches, capped so a long session doesn't keep every search ever made.
+// Oldest-used entries go first (a Map keeps insertion order; reading re-inserts).
+const CACHE_LIMIT = 120;
+function cacheGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const v = map.get(key);
+  map.delete(key); map.set(key, v);
+  return v;
+}
+function cacheSet(map, key, value) {
+  map.delete(key); map.set(key, value);
+  while (map.size > CACHE_LIMIT) map.delete(map.keys().next().value);
+}
 const onlineCache = new Map();
 const barcodeCache = new Map();
 async function searchOnline(q) {
   const key = `${S.settings.region}|${q.toLowerCase().trim()}`;
-  if (onlineCache.has(key)) return onlineCache.get(key);
+  if (onlineCache.has(key)) return cacheGet(onlineCache, key);
   const [usda, off] = await Promise.allSettled([api.usdaSearch(q, S.settings.usdaKey), api.offSearch(q, S.settings.region)]);
   const clean = (e) => String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
   const res = {
@@ -765,7 +794,7 @@ async function searchOnline(q) {
     usdaErr: usda.status === 'rejected' ? clean(usda.reason) : null,
     offErr: off.status === 'rejected' ? clean(off.reason) : null,
   };
-  if (!res.usdaErr && !res.offErr) onlineCache.set(key, res);
+  if (!res.usdaErr && !res.offErr) cacheSet(onlineCache, key, res);
   return res;
 }
 async function lookupBarcode(raw) {
@@ -774,11 +803,11 @@ async function lookupBarcode(raw) {
   const strip = (s) => String(s || '').replace(/^0+/, '');
   const local = myFoods().find((f) => f.barcode && strip(f.barcode) === strip(code));
   if (local) return { food: local, code };
-  if (barcodeCache.has(code)) return { food: barcodeCache.get(code), code };
+  if (barcodeCache.has(code)) return { food: cacheGet(barcodeCache, code), code };
   let food = null, err = null;
   try { food = await api.offBarcode(code); } catch (e) { err = e.message; }
   if (!food) { try { food = await api.usdaBarcode(code, S.settings.usdaKey); } catch (e) { err = err || e.message; } }
-  if (food) barcodeCache.set(code, food);
+  if (food) cacheSet(barcodeCache, code, food);
   return { food, code, err: food ? null : err };
 }
 
@@ -2141,10 +2170,32 @@ function restoreScanner() {
   const b = FS && $('#bcCam', FS.m);
   if (b) b.innerHTML = `${icon('camera')}Use Camera`;
 }
+// The scanner library is only needed for the camera, so it loads on first use instead of at startup.
+let zxingLoading = null;
+function loadZXing() {
+  if (window.ZXing) return Promise.resolve(true);
+  return zxingLoading || (zxingLoading = new Promise((resolve) => {
+    const el = document.createElement('script');
+    el.src = 'vendor/zxing.min.js';
+    el.onload = () => resolve(Boolean(window.ZXing));
+    el.onerror = () => { zxingLoading = null; el.remove(); resolve(false); };
+    document.head.appendChild(el);
+  }));
+}
+// Camera capture and decoding pause while MacroTrack is minimized or hidden,
+// and resume on return if the scanner is still open.
+let camPausedForHidden = false;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && camReader) { camPausedForHidden = true; stopCamera(); restoreScanner(); }
+  else if (!document.hidden && camPausedForHidden) { camPausedForHidden = false; if (FS && $('#bcScanner', FS.m)) startCamera(); }
+});
 async function startCamera() {
   const box = FS && $('#bcScanner', FS.m);
   if (!box) return;
-  if (!window.ZXing) { toast('Barcode scanner failed to load', { icon: 'info' }); return; }
+  const btn = $('#bcCam', FS.m);
+  if (!window.ZXing && btn) btn.innerHTML = '<span class="spinner"></span>Loading…';
+  if (!await loadZXing()) { restoreScanner(); toast('Barcode scanner failed to load', { icon: 'info' }); return; }
+  if (!FS || !$('#bcScanner', FS.m)) return; // closed while loading
   scannerHtml = scannerHtml || box.innerHTML;
   const hints = new Map();
   hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.UPC_E, ZXing.BarcodeFormat.CODE_128]);
@@ -2644,7 +2695,7 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
   const m = openModal(`
     <div class="modal-head"><h2>${title}</h2><div class="spacer"></div><button class="icon-btn ghost" data-close>${icon('x')}</button></div>
     <div class="modal-body">
-      ${base ? `<div class="banner" style="margin-bottom:16px"><div class="ic">${icon('copy')}</div><div style="flex:1"><b>Based on ${esc(base.name)}</b> <span>· ${SOURCE_LABEL[base.source] || base.source}. Your version is saved as a new food; the original stays unchanged.</span></div></div>` : ''}
+      ${base ? `<div class="banner" style="margin-bottom:16px"><div class="ic">${icon('copy')}</div><div style="flex:1"><b>Based on ${esc(base.name)}</b> <span>· ${esc(SOURCE_LABEL[base.source] || base.source)}. Your version is saved as a new food; the original stays unchanged.</span></div></div>` : ''}
       ${existing && existing.basedOn ? `<div class="muted small" style="margin-bottom:12px">Customized from ${esc(existing.basedOn.name)}${existing.note ? ` · ${esc(existing.note)}` : ''}</div>` : ''}
       <div class="form-grid">
         <label class="field full"><span class="field-label">Name</span><input class="input" id="cfName" value="${esc(existing ? existing.name : base ? base.name : '')}" placeholder="e.g. PC Blue Menu Protein Bar"></label>
@@ -3529,9 +3580,11 @@ function initials(name) {
   const parts = (name || '').trim().split(/\s+/).filter(Boolean);
   return parts.length ? (parts[0][0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase() : '';
 }
+const isPhotoData = (v) => typeof v === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(v);
 function avatarHtml(size = 40) {
   const p = S.profile;
-  if (p.avatar) return `<img class="avatar" src="${p.avatar}" alt="" style="width:${size}px;height:${size}px">`;
+  // Only a photo taken in the app (an image data URL) is shown; anything else falls back to initials.
+  if (isPhotoData(p.avatar)) return `<img class="avatar" src="${p.avatar}" alt="" style="width:${size}px;height:${size}px">`;
   const ini = initials(p.name);
   return `<div class="avatar" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.4)}px">${ini ? esc(ini) : icon('person', `style="width:${Math.round(size * 0.56)}px;height:${Math.round(size * 0.56)}px"`)}</div>`;
 }
@@ -3776,8 +3829,17 @@ let remoteSheetOpen = false;
 async function handleRemoteChange(summary, blocked = false) {
   if (remoteSheetOpen || !summary) return;
   if (!blocked && !saveTimer && !localDirty && !saveInFlight && !syncState.error) {
+    const ver = dataVer, epoch = saveEpoch;
     const data = await api.sync.pull();
-    if (data) { replaceState(data); toast(`Updated with changes from ${summary.device}`, { icon: 'cloudOk' }); }
+    if (!data) return;
+    // Something was edited (or the data replaced) while the pull was in flight:
+    // don't overwrite it — ask, as for any other conflict.
+    if (ver !== dataVer || epoch !== saveEpoch || saveTimer || localDirty || saveInFlight) {
+      if (epoch === saveEpoch) handleRemoteChange(summary, true);
+      return;
+    }
+    replaceState(data);
+    toast(`Updated with changes from ${summary.device}`, { icon: 'cloudOk' });
     return;
   }
   openConflictSheet({ local: { savedAt: Date.now(), device: syncState.device || 'This computer', days: Object.keys(S.log).length, weighIns: Object.keys(S.weights).length }, cloud: summary });
@@ -3882,7 +3944,9 @@ async function openRestoreSheet() {
     closeModal();
     replaceState({ ...data, onboarded: true }, { recover: true });
     save();
-    toast(`Restored backup from ${fmtStamp(item.mtime)}`, { icon: 'refresh' });
+    // Only announce success once the restored data is saved to disk.
+    if (await commitNow()) toast(`Restored backup from ${fmtStamp(item.mtime)}`, { icon: 'refresh' });
+    else toast('The backup was loaded but couldn’t be saved yet. Keep MacroTrack open and try again.', { icon: 'info' });
   });
 }
 
@@ -3981,7 +4045,10 @@ function renderSettings() {
         if (!d) return;
         if (!d.log || !d.weights) throw new Error('Not a MacroTrack backup');
         await checkpointBeforeReplace();
-        replaceState({ ...d, onboarded: true }, { recover: true }); save(); toast('Backup imported');
+        replaceState({ ...d, onboarded: true }, { recover: true }); save();
+        // Only announce success once the imported data is saved to disk.
+        if (await commitNow()) toast('Backup imported');
+        else toast('The backup was loaded but couldn’t be saved yet. Keep MacroTrack open and try again.', { icon: 'info' });
       } catch (e) { toast('Import failed: ' + e.message, { icon: 'info' }); }
     },
     reset: () => {

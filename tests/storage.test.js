@@ -150,3 +150,16 @@ test('validation rejects malformed food, serving, quick-add and duplicate IDs', 
     assert.throws(() => validateState({ ...state(), log: { '2026-10-16': entries } }), /Invalid/);
   }
 });
+test('validation rejects profile values the interface cannot show safely', () => {
+  const bad = [
+    { ...state(), profile: { name: 42 } },
+    { ...state(), profile: { name: 'x', avatar: 'x" onerror="alert(1)' } },
+    { ...state(), profile: { name: 'x', avatar: 'https://example.com/a.png' } },
+    { ...state(), foodStats: { f: null } },
+    { ...state(), foodStats: { f: { count: 1, food: { id: 1 } } } },
+  ];
+  for (const input of bad) assert.throws(() => validateState(input), /Invalid/);
+  const photo = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  assert.doesNotThrow(() => validateState({ ...state(), profile: { name: 'x', avatar: photo, heightCm: 180, activity: 1.45, bodyFat: null } }));
+  assert.doesNotThrow(() => validateState({ ...state(), foodStats: { f: { count: 2, food: { id: 'f', name: 'Oats' } } } }), 'older snapshots without servings still load');
+});

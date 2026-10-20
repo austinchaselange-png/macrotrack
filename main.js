@@ -15,8 +15,11 @@ app.on('second-instance', () => {
 });
 const rendererURL = pathToFileURL(path.join(__dirname, 'renderer', 'index.html')).href;
 const trusted = (event) => event.senderFrame && event.senderFrame.url === rendererURL && event.senderFrame === event.sender.mainFrame;
+// Text arguments (searches, codes, keys, paths) are short; refuse anything absurd before it reaches a handler.
+const MAX_TEXT_ARG = 4096;
 const handle = (name, fn) => ipcMain.handle(name, (event, ...args) => {
   if (!trusted(event)) throw new Error('Untrusted application frame');
+  if (args.some((a) => typeof a === 'string' && a.length > MAX_TEXT_ARG)) throw new Error('Request too large');
   return fn(event, ...args);
 });
 const openExternal = (url) => {
@@ -123,6 +126,10 @@ ipcMain.on('data:flush', (event, data, options) => {
   } catch (error) { event.returnValue = { ok: false, error: error.message }; }
 });
 handle('sync:status', () => store.status());
+// Folders the user can enable sync on: ones this process found itself or the user picked in the
+// folder dialog. The page can't name an arbitrary path (audit M-S08).
+const approvedSyncDirs = new Set();
+const approve = (dir) => { if (dir) approvedSyncDirs.add(path.resolve(dir).toLowerCase()); return dir; };
 handle('sync:detect', () => {
   const out = [];
   for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
@@ -132,13 +139,19 @@ handle('sync:detect', () => {
   for (const [provider, p] of [['Google Drive', path.join(os.homedir(), 'Google Drive')], ['Google Drive', path.join(os.homedir(), 'My Drive')], ['OneDrive', process.env.OneDrive], ['Dropbox', path.join(os.homedir(), 'Dropbox')]]) {
     if (p && fs.existsSync(p) && !out.some((x) => x.path === p)) out.push({ provider, path: p });
   }
+  for (const x of out) approve(x.path);
   return out;
 });
 handle('sync:choose', async () => {
   const r = await dialog.showOpenDialog({ title: 'Choose a sync folder', properties: ['openDirectory'] });
-  return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+  return r.canceled || !r.filePaths.length ? null : approve(r.filePaths[0]);
 });
-handle('sync:enable', (_e, dir) => { const result = store.enable(dir); watchCloud(); return result; });
+handle('sync:enable', (_e, dir) => {
+  const current = store.status().dir; // re-enabling the folder already in use is fine
+  const ok = typeof dir === 'string' && (approvedSyncDirs.has(path.resolve(dir).toLowerCase()) || (current && path.resolve(dir).toLowerCase() === path.resolve(String(current)).toLowerCase()));
+  if (!ok) throw new Error('Choose the sync folder with Choose Folder first');
+  const result = store.enable(dir); watchCloud(); return result;
+});
 handle('sync:disable', () => { const result = store.disable(); watchCloud(); return result; });
 handle('sync:pull', () => store.pull());
 handle('sync:keepLocal', () => store.keepLocal());
@@ -190,10 +203,15 @@ handle('data:import', async () => {
     properties: ['openFile'],
   });
   if (canceled || !filePaths.length) return null;
+  // A real backup is a few MB at most; don't read a huge file into memory.
+  if (fs.statSync(filePaths[0]).size > MAX_IMPORT_BYTES) throw new Error('That file is too large to be a MacroTrack backup.');
   return validateState(JSON.parse(fs.readFileSync(filePaths[0], 'utf8')));
 });
 
+const MAX_IMPORT_BYTES = 100 * 1024 * 1024;
 /* ---------------- networking ---------------- */
+// Largest reply accepted from a food database (the full Canadian food list is a few MB).
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 async function getJSON(url, timeoutMs = 9000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -203,7 +221,10 @@ async function getJSON(url, timeoutMs = 9000) {
       if (res.status === 429 || /OVER_RATE_LIMIT/.test(await res.text().catch(() => ''))) throw new Error('HTTP 429 rate limit reached');
       throw new Error(`HTTP ${res.status}`);
     }
-    return await res.json();
+    if (Number(res.headers.get('content-length')) > MAX_RESPONSE_BYTES) throw new Error('Response too large');
+    const text = await res.text();
+    if (text.length > MAX_RESPONSE_BYTES) throw new Error('Response too large');
+    return JSON.parse(text);
   } finally {
     clearTimeout(t);
   }
@@ -491,7 +512,10 @@ handle('cnf:list', async () => {
   return cnfList;
 });
 
-handle('cnf:food', async (_e, id, name) => {
+handle('cnf:food', async (_e, rawId, name) => {
+  // Canadian Nutrient File IDs are numbers; anything else could change the request.
+  const id = String(rawId);
+  if (!/^\d{1,10}$/.test(id)) throw new Error('Unknown food');
   const [nutr, serv] = await Promise.all([
     getJSON(`${CNF}/nutrientamount/?id=${id}&type=json&lang=en`, 15000),
     getJSON(`${CNF}/servingsize/?id=${id}&type=json&lang=en`, 15000).catch(() => []),

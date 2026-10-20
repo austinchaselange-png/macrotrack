@@ -54,6 +54,21 @@ function validateState(data) {
     if (!record(data.settings.reminders)) fail('invalid reminders');
     for (const r of Object.values(data.settings.reminders)) if (!record(r) || typeof r.on !== 'boolean' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(r.time)) fail('invalid reminder');
   }
+  // Members the interface reads directly (audit M-S03/M-S06).
+  const pr = data.profile;
+  if (pr) {
+    if (pr.name != null && typeof pr.name !== 'string') fail('profile name must be text');
+    if (pr.avatar != null && (typeof pr.avatar !== 'string' || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(pr.avatar))) fail('profile photo must be an image');
+    for (const k of ['birthYear', 'heightCm', 'activity']) if (pr[k] != null && !finite(pr[k])) fail(`profile ${k} must be a number`);
+    if (pr.bodyFat != null && !finite(pr.bodyFat)) fail('profile body fat must be a number');
+    for (const k of ['sex', 'birthday', 'diet']) if (pr[k] != null && typeof pr[k] !== 'string') fail(`profile ${k} must be text`);
+  }
+  for (const f of [...(data.customFoods || [])]) if (f.source != null && typeof f.source !== 'string') fail('food source must be text');
+  // Light check only: older saves may hold food snapshots in an earlier shape.
+  for (const st of Object.values(data.foodStats || {})) {
+    if (!record(st)) fail('invalid food statistics');
+    if (st.food != null && (!record(st.food) || typeof st.food.id !== 'string' || typeof st.food.name !== 'string')) fail('invalid food statistics');
+  }
   if (data.profile?.allergens != null && (!Array.isArray(data.profile.allergens) || data.profile.allergens.some((x) => typeof x !== 'string'))) fail('invalid allergens');
   if (data.settings?.pinned != null && (!Array.isArray(data.settings.pinned) || data.settings.pinned.some((x) => typeof x !== 'string'))) fail('invalid pinned nutrients');
   const g = data.goals;
