@@ -66,7 +66,9 @@ const MacroNutrition = (() => {
     if (missing.length) out.push({ code: 'missing', text: `The source doesn't report ${missing.map((k) => ({ p: 'protein', c: 'carbs', f: 'fat' }[k])).join(', ')}.` });
     const kcal = Number(n.kcal) || 0, fromMacros = macroCalories(n) + (Number(n.alc) || 0) * 7;
     const name = `${food.name || ''} ${food.aliases || ''}`;
-    if (kcal >= 40 && fromMacros < kcal * 0.25 && !/\b(coffee|tea|water|diet|zero|spray|seasoning|spice|salt)\b/i.test(name)) {
+    // Alcohol carries calories that search results often omit, so drinks skip the energy check.
+    const alcoholic = /\b(alcohol\w*|liqueur|wine|beer|lager|ale|cider|vodka|whisk(e)?y|rum|gin|tequila|brandy|proof|cocktail|sake|caesar cocktail)\b/i.test(name);
+    if (alcoholic) { /* skip */ } else if (kcal >= 40 && fromMacros < kcal * 0.25 && !/\b(coffee|tea|water|diet|zero|spray|seasoning|spice|salt)\b/i.test(name)) {
       out.push({ code: 'energy', text: `${Math.round(kcal)} kcal per 100 g, but the protein, fat and carbs only add up to ${Math.round(fromMacros)}.` });
     } else if (food.energyInconsistent || (fromMacros > 0 && Math.abs(kcal - fromMacros) > Math.max(40, kcal * 0.25))) {
       out.push({ code: 'energy', text: `Calories (${Math.round(kcal)}) don't match the macros (${Math.round(fromMacros)} kcal) per 100 g.` });

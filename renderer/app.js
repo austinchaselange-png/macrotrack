@@ -710,6 +710,7 @@ function scoreFood(food, qTokens, qNorm) {
   if (S.favorites.includes(food.id)) total += 4;
   if (food.ca && canada()) total += 1.5;
   if (food.n && foodIssues(food).length) total -= 3;
+  if (food.source !== "custom" && customVersionsOf(food).length) total -= 6; // your saved version ranks first
   return total;
 }
 function rankFoods(list, q, limit = 50) {
@@ -2779,7 +2780,9 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
   }
   const round2 = (v) => Math.round(v * 100) / 100;
   // Values the source never reported start blank, so the label value gets typed in rather than a fake 0.
-  const per = (k) => (src && src.n[k] != null && !(src.missing || []).includes(k) ? round2((src.n[k] * serv.g) / 100) : '');
+  // When the source data looks wrong, its zero macros start blank too (old records don't say what was missing).
+  const suspect = base && foodIssues(base).length;
+  const per = (k) => (src && src.n[k] != null && !(src.missing || []).includes(k) && !(suspect && ['p', 'c', 'f'].includes(k) && !(src.n[k] > 0)) ? round2((src.n[k] * serv.g) / 100) : '');
   const startUnit = src && src.volumeMl ? 'ml' : 'g';
   const nf = (id, label, unit, cls = '') => `<label class="field"><span class="field-label ${cls}">${label}</span><div class="input-suffix"><input class="input num" id="cf_${id}" type="number" min="0" step="any" value="${per(id)}"><span>${unit}</span></div></label>`;
   const usedIn = existing ? Object.values(S.log).reduce((s, list) => s + list.filter((e) => !e.quick && e.food.id === existing.id).length, 0) : 0;

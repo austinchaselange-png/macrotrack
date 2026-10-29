@@ -116,3 +116,13 @@ test('offline errors read as plain words', () => {
   const run = renderer();
   assert.match(run(`friendlyNetError(new Error("Error invoking remote method 'usda:search': TypeError: fetch failed"))`), /offline/);
 });
+test('alcoholic drinks are not flagged for missing calories', () => {
+  assert.deepEqual(N.qualityIssues({ name: 'Alcoholic beverage, liqueur, coffee, 53 proof', n: { kcal: 336, p: 0.1, c: 46.8, f: 0.3 } }), []);
+});
+test('your saved version outranks the original in search', () => {
+  const run = renderer();
+  run(`S.foodStats[${JSON.stringify(OPTIFIBER.id)}] = { count: 2, last: 1, food: ${JSON.stringify(OPTIFIBER)} };
+       S.favorites = [${JSON.stringify(OPTIFIBER.id)}];
+       S.customFoods.push({ id: 'custom:z', source: 'custom', name: 'OPTIFIBER Prebiotic Fiber Supplement', barcode: '', n: { kcal: 375, p: 0, c: 100, f: 0 }, servings: [{ label: '2 tsp', g: 4 }], basedOn: { id: ${JSON.stringify(OPTIFIBER.id)}, name: 'x', source: 'off' } });`);
+  assert.equal(run('rankFoods(myFoods(), "optifiber")[0].id'), 'custom:z');
+});
