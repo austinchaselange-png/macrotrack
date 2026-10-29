@@ -1,7 +1,7 @@
 {
   "name": "macrotrack",
   "productName": "MacroTrack",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "A desktop nutrition tracker modeled after MacroFactor",
   "main": "main.js",
   "scripts": {

@@ -1059,7 +1059,7 @@ function quickActions(anchor) {
 }
 
 /* ---------------- About, shortcuts, context menus ---------------- */
-const APP_VERSION = '2.7.0';
+const APP_VERSION = '2.7.1';
 function openAboutSheet() {
   openModal(`<div class="about">
       <button class="icon-btn about-x" data-close>${icon('x')}</button>
