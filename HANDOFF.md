@@ -1,6 +1,15 @@
 # MacroTrack â€” project handoff
 
-_Last updated 2026-10-16. Installed version: **2.6.0**._
+## Update 2026-10-29: version 2.7.0 installed
+- **2.7.0** = the 2.6.2 fixes (overwritten by a 2.6.0 reinstall on Oct 18) plus food-database and data-safety fixes. See `audits/full-audit-2026-10-29.md` and `git log` (this folder is now a git repo).
+- Tests: `npm test` (59, including `tests/food-database.test.js`). Test profile: set `MACROTRACK_USER_DATA` to an absolute folder before `npm start`.
+- The USDA key lives in git-ignored `local-secrets.json`, which is packaged into the build. `MACROTRACK_USDA_KEY` or a key in Settings overrides it.
+- Runtime: Electron 44.8.0 / electron-builder 26.15.3 (pinned). After `npm ci`, run `node node_modules/electron/install.js`.
+- **Claude desktop sessions run sandboxed.** An Oct 16 write left a stale shadow copy at `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\MacroTrack`, so from inside Claude `%APPDATA%\MacroTrack` shows old data. Never launch the installed app from a Claude session and never trust that read; verify data with the Drive mirror `G:\My Drive\Projects\MacroTrack`.
+- Backups from this build: `..\macrotrack-backups\2026-10-29-pre-food-db\` (source, the 2.6.0 app, Drive data + SHA-256). Rollback installer for 2.6.0: `..\chrono\dist\MacroTrack Setup 2.6.0.exe`.
+- Expenditure now learns only from days marked complete (Food Log → "Mark complete").
+
+_Earlier notes (2026-10-16, version 2.6.0) follow._
 
 MacroTrack is a desktop nutrition tracker built with Electron and modeled on MacroFactor. It covers food logging, macros and nutrients, trend weight, adaptive expenditure, and coached or manual strategy, and it syncs across computers through a cloud-drive folder. It runs on Windows and belongs to Austin. Its look is the house style that the sister app **Chrono** now copies (see `projects\chrono-app\HANDOFF.md`).
 
