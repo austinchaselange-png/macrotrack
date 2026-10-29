@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   load: () => ipcRenderer.invoke('data:load'),
+  onExternal: (fn) => ipcRenderer.on('data:external', (_e, d) => fn(d)),
   save: (data, options) => ipcRenderer.invoke('data:save', data, options),
   saveSync: (data, options) => ipcRenderer.sendSync('data:flush', data, options),
   exportData: (data) => ipcRenderer.invoke('data:export', data),

@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { validateState } = require('./state-validation');
+const { merge } = require('./state-merge');
 
 function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -33,6 +34,10 @@ function createStore({ userDir, hostname, namespace = 'MacroTrack Revised', now 
   const backupDir = path.join(userDir, 'backups');
   let cfg;
   let loadBlocked = false;
+  // The copy of the data file this app last read or wrote. If the file differs from it, another app
+  // (the Chronus panel) changed it, and our next save merges instead of overwriting.
+  let base = null, baseFp = null;
+  const setBase = (d) => { base = d ? JSON.parse(JSON.stringify(d)) : null; baseFp = d ? fingerprint(d) : null; };
   function config() {
     if (!cfg) {
       if (fs.existsSync(configFile)) {
@@ -79,15 +84,16 @@ function createStore({ userDir, hostname, namespace = 'MacroTrack Revised', now 
     }
     let remote;
     try { remote = read(cloudFile()); }
-    catch (e) { const c = config(); c.lastError = `Cloud copy could not be read: ${e.message}`; saveConfig(); return { data: local, source: local ? 'local' : 'none' }; }
+    catch (e) { const c = config(); c.lastError = `Cloud copy could not be read: ${e.message}`; saveConfig(); setBase(local); return { data: local, source: local ? 'local' : 'none' }; }
+    setBase(local);
     if (!remote) return { data: local, source: local ? 'local' : 'none' };
-    if (!local) { writeAtomic(dataFile, JSON.stringify(remote)); ack(remote); return { data: remote, source: 'cloud' }; }
+    if (!local) { writeAtomic(dataFile, JSON.stringify(remote)); ack(remote); setBase(remote); return { data: remote, source: 'cloud' }; }
     const c = config(), lh = fingerprint(local), rh = fingerprint(remote);
     if (lh === rh) { ack(remote); return { data: local, source: 'local' }; }
     if (rh === c.lastSyncedHash) return { data: local, source: 'local' };
     if (lh === c.lastSyncedHash) {
       backup(local, 'before-sync');
-      writeAtomic(dataFile, JSON.stringify(remote)); ack(remote);
+      writeAtomic(dataFile, JSON.stringify(remote)); ack(remote); setBase(remote);
       return { data: remote, source: 'cloud' };
     }
     return { data: local, conflict: { local: summarize(local), cloud: summarize(remote) } };
@@ -107,10 +113,20 @@ function createStore({ userDir, hostname, namespace = 'MacroTrack Revised', now 
     // Preserve yesterday's last working state before today's first mutation.
     const previous = !loadBlocked ? read(dataFile) : null;
     if (previous) daily(previous);
+    // Another app changed the file since we last read it: keep its changes.
+    let merged = false;
+    if (!replace && previous && base && fingerprint(previous) !== baseFp) {
+      const savedAt = data.savedAt;
+      data = merge(base, previous, data);
+      data.savedAt = Math.max(savedAt, (previous.savedAt || 0) + 1);
+      validateState(data);
+      merged = true;
+    }
     writeAtomic(dataFile, JSON.stringify(data));
+    setBase(data);
     loadBlocked = false;
     daily(data);
-    const result = { savedAt: data.savedAt, localSaved: true };
+    const result = { savedAt: data.savedAt, localSaved: true, ...(merged ? { merged: data } : {}) };
     const file = cloudFile();
     if (file) {
       try {
@@ -140,7 +156,7 @@ function createStore({ userDir, hostname, namespace = 'MacroTrack Revised', now 
   function pull() {
     const remote = read(cloudFile()); if (!remote) return null;
     backup(read(dataFile), 'before-sync');
-    writeAtomic(dataFile, JSON.stringify(remote)); ack(remote); loadBlocked = false;
+    writeAtomic(dataFile, JSON.stringify(remote)); ack(remote); setBase(remote); loadBlocked = false;
     return remote;
   }
   function keepLocal() {
@@ -174,11 +190,16 @@ function createStore({ userDir, hostname, namespace = 'MacroTrack Revised', now 
     } catch { return null; }
   }
   function backupNow() { const local = read(dataFile); if (local) backup(local, 'manual'); return !!local; }
+  /** The data file changed and it wasn't us: return the new contents (validated), else null. */
+  function localChange() {
+    if (loadBlocked || !baseFp) return null;
+    try { const d = read(dataFile); return d && fingerprint(d) !== baseFp ? d : null; } catch { return null; }
+  }
   function remoteChange() {
     try { const d = read(cloudFile()); return d && fingerprint(d) !== config().lastSyncedHash ? summarize(d) : null; }
     catch { return null; }
   }
-  return { dataFile, backupDir, config, saveConfig, cloudDir, cloudFile, status, load, save, enable, disable, pull, keepLocal, backups, readBackup, backupNow, remoteChange };
+  return { dataFile, backupDir, config, saveConfig, cloudDir, cloudFile, status, load, save, enable, disable, pull, keepLocal, backups, readBackup, backupNow, remoteChange, localChange };
 }
 
 module.exports = { createStore, writeAtomic, fingerprint, summarize };

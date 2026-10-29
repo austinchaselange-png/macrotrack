@@ -118,6 +118,14 @@ function watchCloud() {
   });
 }
 app.whenReady().then(() => { if (store.config().syncDir) watchCloud(); });
+// The Chronus panel can log food into the same file. Watch it, and hand the window any change
+// that wasn't ours (storage compares against the last copy it read or wrote).
+app.whenReady().then(() => {
+  fs.watchFile(DATA_FILE(), { interval: 2000 }, () => {
+    const data = store.localChange();
+    if (data && mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('data:external', data);
+  });
+});
 handle('data:load', () => store.load());
 handle('data:save', (_e, data, options) => store.save(data, { replace: options?.replace === true }));
 // The final local commit completes before Chromium is allowed to unload the window.

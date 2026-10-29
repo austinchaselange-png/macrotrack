@@ -31,7 +31,8 @@
       "storage.js",
       "state-validation.js",
       "nutrition-core.js",
-      "local-secrets.json"
+      "local-secrets.json",
+      "state-merge.js"
     ],
     "win": {
       "target": "nsis",

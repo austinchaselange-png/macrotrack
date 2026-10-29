@@ -129,11 +129,23 @@ async function flushSave() {
   if (dataLoadFailed && !needsRecoveryBackup) { toast('Saving is paused to protect unreadable data. Import or restore a backup first.', { icon: 'info' }); return; }
   saveInFlight = true;
   const ver = dataVer, epoch = saveEpoch, replace = needsRecoveryBackup;
+  const sent = JSON.parse(JSON.stringify(S));
   try {
     activeSave = api.save(S, { replace });
     const st = await activeSave;
     if (epoch !== saveEpoch) return;
     if (st && typeof st === 'object') {
+      if (st.merged) {
+        // Chronus logged something since our last read; storage merged it in. Show the merged copy,
+        // folding in anything edited here while the save was running.
+        const merged = st.merged;
+        delete st.merged;
+        S = hydrate(ver === dataVer ? merged : MacroMerge.merge(sent, merged, S));
+        memo = { ver: -1 };
+        for (const f of COMMON_FOODS) applyEnrichment(f);
+        if (ver === dataVer) setTimeout(() => { if (typeof render === 'function' && S.onboarded) { if (FS && FS.tab === 'search') fsBuildResults(); render(); } }, 0);
+        toast('Updated with food logged in Chronus', { icon: 'refresh' });
+      }
       syncState = st;
       if (st.savedAt) S.savedAt = st.savedAt;
       if (replace) { needsRecoveryBackup = false; dataLoadFailed = false; }
@@ -4308,6 +4320,8 @@ function renderOnboarding() {
   try { syncState = await api.sync.status(); } catch { syncState = { enabled: false }; }
   try { syncCandidates = await api.sync.detect(); } catch { syncCandidates = []; }
   if (api.sync && api.sync.onRemote) api.sync.onRemote((s) => handleRemoteChange(s));
+  // Food logged from the Chronus panel: a save merges it in (see flushSave) and syncs it.
+  if (api.onExternal) api.onExternal(() => { if (!dataLoadFailed && S.onboarded) save(); });
   try { hasDefaultKey = api.hasDefaultUsdaKey ? await api.hasDefaultUsdaKey() : false; } catch { hasDefaultKey = false; }
   dataLoadFailed = !!loaded?.loadError;
   dataVer++;
