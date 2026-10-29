@@ -28,9 +28,10 @@ const openExternal = (url) => {
 
 const DATA_FILE = () => path.join(app.getPath('userData'), 'macrotrack-data.json');
 const UA = 'MacroTrack-Desktop/1.0 (personal nutrition tracker)';
-// A user-supplied key in Settings takes precedence. An environment key is useful
-// for development; packaged builds contain no shared credential.
-const DEFAULT_USDA_KEY = process.env.MACROTRACK_USDA_KEY || '';
+// A key saved in Settings takes precedence. Otherwise use MACROTRACK_USDA_KEY, then the owner's key from
+// local-secrets.json (git-ignored, packaged with the private build so it stays out of the source).
+const readLocalSecrets = () => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'local-secrets.json'), 'utf8')); } catch { return {}; } };
+const DEFAULT_USDA_KEY = process.env.MACROTRACK_USDA_KEY || readLocalSecrets().usdaKey || '';
 
 const BG = { dark: '#1e1e1e', light: '#f5f5f7' };
 
@@ -234,6 +235,9 @@ const OFF_MAP = {
   vitE: ['vitamin-e', 1000], vitK: ['vitamin-k', 1e6], b12: ['vitamin-b12', 1e6], fol: ['vitamin-b9', 1e6], om3: ['omega-3-fat', 1],
   caff: ['caffeine', 1000],
 };
+const reportedNum = (v) => v != null && v !== '' && Number.isFinite(typeof v === 'string' ? Number(v) : v);
+/** Macros the source left blank. They stay 0 for arithmetic but are listed so the app can say "unknown". */
+const offMissing = (raw) => [['p', 'proteins_100g'], ['c', 'carbohydrates_100g'], ['f', 'fat_100g']].filter(([, f]) => !reportedNum(raw[f])).map(([k]) => k);
 function offNutrients(raw, kcal) {
   const out = { kcal, p: num(raw.proteins_100g), c: num(raw.carbohydrates_100g), f: num(raw.fat_100g) };
   for (const [k, [name, factor]] of Object.entries(OFF_MAP)) {
@@ -274,10 +278,11 @@ function normalizeOFF(p) {
   const nutrients = offNutrients(n, Number.isFinite(kcal) ? kcal : 0);
   const energy = Nutrition.resolveEnergy(kcal, nutrients);
   nutrients.kcal = energy.kcal;
+  const missing = offMissing(n);
   const food = {
     id: 'off:' + p.code,
     source: 'off',
-    name,
+    name: Nutrition.tidyName(name),
     brand: brand || '',
     barcode: p.code || '',
     n: nutrients,
@@ -289,6 +294,7 @@ function normalizeOFF(p) {
     energyInconsistent: energy.inconsistent,
     servingWarning: sq > 0 && !servingMass ? `Source serving is ${sq} ${servingUnit}; its gram weight is unknown.` : '',
   };
+  if (missing.length) food.missing = missing;
   if (!food.n.kcal && !food.n.p && !food.n.c && !food.n.f) return null;
   const tags = Array.isArray(p.allergens_tags) ? p.allergens_tags : [];
   if (tags.length) {
@@ -307,21 +313,26 @@ handle('off:barcode', async (_e, code) => {
   return Nutrition.sameGtin(found, clean) ? normalizeOFF({ ...data.product, code: found }) : null;
 });
 
-async function offSearchOnce(q, canadaOnly) {
-  const query = canadaOnly ? `${q} countries_tags:"en:canada"` : q;
-  const data = await getJSON(`https://search.openfoodfacts.org/search?q=${encodeURIComponent(query)}&page_size=30&langs=en,fr&fields=${OFF_FIELDS}`, 8000);
+const REGION_TAG = { ca: 'en:canada', us: 'en:united-states' };
+async function offSearchOnce(q, country, langs = 'en') {
+  const query = country ? `${q} countries_tags:"${country}"` : q;
+  const data = await getJSON(`https://search.openfoodfacts.org/search?q=${encodeURIComponent(query)}&page_size=30&langs=${langs}&fields=${OFF_FIELDS}`, 8000);
   return (data.hits || []).map(normalizeOFF).filter(Boolean);
 }
 
 handle('off:search', async (_e, q, region) => {
-  if (region === 'ca') {
-    // Canadian products first, then the rest of the world (deduped).
-    const [ca, world] = await Promise.allSettled([offSearchOnce(q, true), offSearchOnce(q, false)]);
+  const country = REGION_TAG[region];
+  if (country) {
+    // Products sold in your country first; the rest of the world only fills a short list.
+    const langs = region === 'ca' ? 'en,fr' : 'en';
+    const [local, world] = await Promise.allSettled([offSearchOnce(q, country, langs), offSearchOnce(q, null, langs)]);
     const out = [], seen = new Set();
-    for (const f of [...(ca.value || []).map((x) => ({ ...x, ca: true })), ...(world.value || [])]) {
+    const localHits = (local.value || []).map((x) => ({ ...x, ca: region === 'ca' ? true : x.ca, local: true }));
+    const worldHits = (world.value || []).slice(0, localHits.length >= 10 ? 5 : 30);
+    for (const f of [...localHits, ...worldHits]) {
       if (!seen.has(f.id)) { seen.add(f.id); out.push(f); }
     }
-    if (out.length || (ca.status === 'fulfilled' && world.status === 'fulfilled')) return out;
+    if (out.length || (local.status === 'fulfilled' && world.status === 'fulfilled')) return out;
   } else {
     try {
       const hits = await offSearchOnce(q, false);
@@ -418,6 +429,7 @@ function normalizeUSDA(f) {
     if (id != null && val != null && byId[id] == null) byId[id] = num(val);
   }
   const cleanName = (f.description || '').replace(/\s+/g, ' ').trim();
+  const missing = ['p', 'c', 'f'].filter((k) => !FDC[k].some((id) => byId[id] != null && Number.isFinite(byId[id])));
   const n = mapNutrients(byId, FDC, fdcExtras);
   const reported = n.kcal > 0 ? n.kcal : NaN;
   const energy = Nutrition.resolveEnergy(reported, n);
@@ -436,6 +448,7 @@ function normalizeUSDA(f) {
     energyEstimated: energy.estimated,
     energyInconsistent: energy.inconsistent,
     servingWarning: /^(ml|mlt)$/i.test(f.servingSizeUnit || '') ? 'The source lists a volume serving without a gram weight.' : '',
+    ...(missing.length ? { missing } : {}),
   };
 }
 

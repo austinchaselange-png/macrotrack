@@ -1,7 +1,7 @@
 {
   "name": "macrotrack",
   "productName": "MacroTrack",
-  "version": "2.6.2",
+  "version": "2.7.0",
   "description": "A desktop nutrition tracker modeled after MacroFactor",
   "main": "main.js",
   "scripts": {
@@ -30,7 +30,8 @@
       "package.json",
       "storage.js",
       "state-validation.js",
-      "nutrition-core.js"
+      "nutrition-core.js",
+      "local-secrets.json"
     ],
     "win": {
       "target": "nsis",

@@ -142,8 +142,11 @@ async function flushSave() {
     }
   } catch (error) {
     if (epoch === saveEpoch) {
+      const first = syncState.error !== 'Local save failed';
       syncState = { ...syncState, error: 'Local save failed' };
-      toast('Could not save your changes: ' + String(error.message || error), { icon: 'info' });
+      if (first) toast('Could not save your changes: ' + String(error.message || error), { icon: 'info' });
+      // Keep retrying quietly; the toolbar warning stays until a save succeeds.
+      clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 5000);
     }
   } finally {
     saveInFlight = false;
@@ -636,8 +639,24 @@ function avatar(food, size = '') {
 function norm(s) {
   return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/&/g, ' and ').replace(/[%]/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
 }
-function stem(w) { return w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w; }
+/** Singular form: berries → berry, potatoes → potato, peaches → peach, eggs → egg. */
+function stem(w) {
+  if (w.length <= 3 || /\d/.test(w)) return w;
+  if (w.endsWith('ies') && w.length > 4) return w.slice(0, -3) + 'y';
+  if (/(oes|ches|shes|sses|xes|zes)$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us')) return w.slice(0, -1);
+  return w;
+}
 function toks(s) { return norm(s).split(' ').filter(Boolean).map(stem); }
+// Words that describe how much or how, not what — dropped from queries so "cup of coffee" finds Coffee.
+const STOP_WORDS = new Set(['a', 'an', 'the', 'of', 'and', 'with', 'in', 'on', 'for', 'some', 'my', 'cup', 'cups', 'slice', 'slices', 'piece', 'pieces', 'serving', 'servings', 'bowl', 'glass', 'plate', 'handful', 'tbsp', 'tsp', 'tablespoon', 'teaspoon', 'oz', 'g', 'gram', 'grams']);
+const QUERY_SYNONYMS = { pb: 'peanut butter', pbj: 'peanut butter jelly', oj: 'orange juice', evoo: 'olive oil', bbq: 'barbecue', mac: 'macaroni', choc: 'chocolate' };
+function queryToks(q) {
+  const words = norm(q).split(' ').filter(Boolean).flatMap((w) => (QUERY_SYNONYMS[w] ? QUERY_SYNONYMS[w].split(' ') : [w]));
+  let kept = words.filter((w) => !STOP_WORDS.has(w));
+  if (kept.length > 1) kept = kept.filter((w) => w.length > 1 || /\d/.test(w)); // "pb & j" → peanut butter
+  return (kept.length ? kept : words).map(stem);
+}
 function lev(a, b, max) {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -672,7 +691,8 @@ function scoreFood(food, qTokens, qNorm) {
       if (w === qt) s = 10;
       else if (w.startsWith(qt)) s = 8 - Math.min(2, (w.length - qt.length) * 0.25);
       else if (qt.length >= 3 && w.includes(qt)) s = 4.5;
-      else if (qt.length >= 4 && w.length >= 3 && lev(w, qt, qt.length >= 7 ? 2 : 1) <= (qt.length >= 7 ? 2 : 1)) s = 4;
+      // Typos: same first letter only, so "potatoes" doesn't match "tomato".
+      else if (qt.length >= 4 && w.length >= 3 && w[0] === qt[0] && lev(w, qt, qt.length >= 7 ? 2 : 1) <= (qt.length >= 7 ? 2 : 1)) s = 4;
       else if (qt.startsWith(w) && w.length >= 4) s = 3;
       if (s * mult > best) best = s * mult;
     };
@@ -689,13 +709,40 @@ function scoreFood(food, qTokens, qNorm) {
   if (st) total += Math.min(10, Math.log2(st.count + 1) * 3);
   if (S.favorites.includes(food.id)) total += 4;
   if (food.ca && canada()) total += 1.5;
+  if (food.n && foodIssues(food).length) total -= 3;
   return total;
 }
 function rankFoods(list, q, limit = 50) {
-  const qt = toks(q);
-  const qn = norm(q);
+  const qt = queryToks(q);
+  const qn = qt.join(' ');
   if (!qt.length) return [];
   return list.map((f) => ({ f, s: scoreFood(f, qt, qn) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).slice(0, limit).map((x) => x.f);
+}
+/**
+ * Online results arrive in each service's own order. Rank them with the same scorer (keeping
+ * non-matching hits at the end, since the service matched them for a reason) and drop duplicates:
+ * same barcode, or same name + brand. When two records collide, keep the more complete one.
+ */
+function rankOnline(list, q, exclude = new Set()) {
+  const qt = queryToks(q), qn = qt.join(' ');
+  const best = new Map();
+  list.forEach((f, i) => {
+    if (exclude.has(f.id) || supersededIds().has(f.id)) return;
+    const key = MacroNutrition.gtinKey(f.barcode) || `${norm(f.name)}|${norm(f.brand)}`;
+    const cur = best.get(key);
+    if (!cur || MacroNutrition.completeness(f) > MacroNutrition.completeness(cur.f)) best.set(key, { f, i });
+  });
+  return [...best.values()]
+    .map(({ f, i }) => ({ f, s: (qt.length ? scoreFood(f, qt, qn) : 0) + (f.local ? 2 : 0), i }))
+    .sort((a, b) => (b.s > 0) - (a.s > 0) || b.s - a.s || a.i - b.i)
+    .map((x) => x.f);
+}
+const issueCache = new WeakMap();
+function foodIssues(food) {
+  if (!food || !food.n) return [];
+  let v = issueCache.get(food);
+  if (!v) { v = MacroNutrition.qualityIssues(food); issueCache.set(food, v); }
+  return v;
 }
 function highlight(name, q) {
   const out = esc(name);
@@ -704,21 +751,45 @@ function highlight(name, q) {
   const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
   return out.replace(re, '<mark>$1</mark>');
 }
+/* A custom food can replace the food it was made from ("supersedes"): the original then disappears
+   from search, history, favourites and barcode matches, and the custom version shows instead. */
+function supersededIds() {
+  return new Set(S.customFoods.map((f) => f.supersedes).filter(Boolean));
+}
+function replacementFor(id) {
+  return S.customFoods.find((f) => f.supersedes === id) || null;
+}
+/** Your own saved versions of a food that don't yet replace it. */
+function customVersionsOf(food) {
+  return food ? S.customFoods.filter((f) => f.id !== food.id && f.basedOn && f.basedOn.id === food.id && f.supersedes !== food.id) : [];
+}
 function myFoods() {
   const map = new Map();
+  const gone = supersededIds();
   for (const f of S.customFoods) map.set(f.id, f);
-  for (const [id, st] of Object.entries(S.foodStats)) if (!map.has(id) && st.food) map.set(id, st.food);
+  for (const [id, st] of Object.entries(S.foodStats)) if (!map.has(id) && !gone.has(id) && st.food) map.set(id, st.food);
   return [...map.values()];
 }
 function recentFoods(limit = 40) {
+  const seen = new Set();
   return Object.entries(S.foodStats)
     .filter(([, st]) => st.food && st.count > 0)
     .sort((a, b) => b[1].last - a[1].last)
-    .slice(0, limit)
-    .map(([, st]) => S.customFoods.find((c) => c.id === st.food.id) || st.food);
+    .map(([id, st]) => replacementFor(id) || S.customFoods.find((c) => c.id === st.food.id) || st.food)
+    .filter((f) => !seen.has(f.id) && seen.add(f.id))
+    .slice(0, limit);
 }
 function findFoodById(id) {
-  return S.customFoods.find((f) => f.id === id) || S.foodStats[id]?.food || COMMON_FOODS.find((f) => f.id === id);
+  return replacementFor(id) || S.customFoods.find((f) => f.id === id) || S.foodStats[id]?.food || COMMON_FOODS.find((f) => f.id === id);
+}
+/** Make a custom food stand in for the original everywhere, carrying over its barcode and favourite. */
+function supersede(custom, original) {
+  if (!custom || !original || custom.id === original.id) return;
+  custom.supersedes = original.id;
+  if (!custom.barcode && original.barcode) custom.barcode = original.barcode;
+  const i = S.favorites.indexOf(original.id);
+  if (i >= 0) { if (S.favorites.includes(custom.id)) S.favorites.splice(i, 1); else S.favorites[i] = custom.id; }
+  if (S.foodStats[custom.id]) S.foodStats[custom.id].food = snapshot(custom);
 }
 function snapshot(food) {
   const { id, source, name, brand, barcode, n, servings, ca, allergens, basedOn, note } = food;
@@ -726,7 +797,7 @@ function snapshot(food) {
   if (allergens && allergens.length) out.allergens = [...allergens];
   if (basedOn) out.basedOn = basedOn;
   if (note) out.note = note;
-  for (const key of ['packageSize', 'retrievedAt', 'energyEstimated', 'energyInconsistent', 'servingWarning', 'enrichedFrom', 'estimatedNutrients']) {
+  for (const key of ['packageSize', 'retrievedAt', 'energyEstimated', 'energyInconsistent', 'servingWarning', 'enrichedFrom', 'estimatedNutrients', 'missing', 'filledFrom', 'supersedes', 'volumeMl']) {
     if (food[key] != null) out[key] = Array.isArray(food[key]) ? [...food[key]] : food[key];
   }
   return out;
@@ -777,7 +848,6 @@ async function searchOnline(q) {
   const key = `${S.settings.region}|${q.toLowerCase().trim()}`;
   if (onlineCache.has(key)) return onlineCache.get(key);
   const [usda, off] = await Promise.allSettled([api.usdaSearch(q, S.settings.usdaKey), api.offSearch(q, S.settings.region)]);
-  const clean = (e) => String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
   const res = {
     usda: usda.status === 'fulfilled' ? usda.value : [],
     off: off.status === 'fulfilled' ? off.value : [],
@@ -790,16 +860,28 @@ async function searchOnline(q) {
 async function lookupBarcode(raw) {
   const code = String(raw).replace(/\D/g, '');
   if (!MacroNutrition.validGtin(code)) return { food: null, code, err: 'Enter a valid 8, 12, 13 or 14 digit barcode.' };
-  const local = myFoods().filter((f) => f.barcode && MacroNutrition.sameGtin(f.barcode, code));
+  let local = myFoods().filter((f) => f.barcode && MacroNutrition.sameGtin(f.barcode, code));
+  // Your own version of a scanned product wins over the original it was made from.
+  const mine = local.filter((f) => f.source === 'custom' || f.source === 'recipe');
+  if (mine.length && local.length > mine.length) local = local.filter((f) => mine.includes(f) || !mine.some((c) => c.basedOn && c.basedOn.id === f.id));
   if (local.length > 1) return { food: null, matches: local, code };
   if (local.length) return { food: local[0], code };
   if (barcodeCache.has(code)) return { food: barcodeCache.get(code), code };
-  let food = null, err = null;
-  try { food = await api.offBarcode(code); } catch (e) { err = e.message; }
-  if (!food) { try { food = await api.usdaBarcode(code, S.settings.usdaKey); } catch (e) { err = err || e.message; } }
+  // Ask both databases at once and combine: one source often has the label the other is missing.
+  const [off, usda] = await Promise.allSettled([api.offBarcode(code), api.usdaBarcode(code, S.settings.usdaKey)]);
+  const food = MacroNutrition.mergeProducts(off.value || null, usda.value || null);
+  const err = food ? null : off.status === 'rejected' && usda.status === 'rejected' ? friendlyNetError(off.reason) : null;
   if (food) barcodeCache.set(code, food);
-  return { food, code, err: food ? null : err };
+  return { food, code, err };
 }
+/** Electron's raw network errors ("Error invoking remote method…: TypeError: fetch failed") in plain words. */
+function friendlyNetError(e) {
+  const s = String(e?.message || e || '').replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  if (/fetch failed|ENOTFOUND|ECONNREFUSED|ECONNRESET|network|aborted|ETIMEDOUT/i.test(s)) return 'Couldn’t reach it — you may be offline.';
+  if (/429|rate limit/i.test(s)) return 'Too many searches for now (rate limit). Add your own USDA key in Settings or try again later.';
+  return s;
+}
+const clean = friendlyNetError;
 
 /* ---------------- logging ---------------- */
 function bumpStats(food, servingLabel, qty) {
@@ -964,7 +1046,7 @@ function quickActions(anchor) {
 }
 
 /* ---------------- About, shortcuts, context menus ---------------- */
-const APP_VERSION = '2.6.2';
+const APP_VERSION = '2.7.0';
 function openAboutSheet() {
   openModal(`<div class="about">
       <button class="icon-btn about-x" data-close>${icon('x')}</button>
@@ -2213,7 +2295,10 @@ function fsResultRow(food, i) {
     metaTail = '<span>Canadian Nutrient File reference food</span>';
   }
   const flags = foodFlags(food);
-  const chip = (flags.length ? `<span class="chip warn" title="May contain ${flags.map((x) => x.label.toLowerCase()).join(', ')}">${esc(flags[0].label)}${flags.length > 1 ? ` +${flags.length - 1}` : ''}</span>` : '') + (food.source !== 'common' ? sourceChip(food.source) : '');
+  const issues = foodIssues(food);
+  const chip = (flags.length ? `<span class="chip warn" title="May contain ${flags.map((x) => x.label.toLowerCase()).join(', ')}">${esc(flags[0].label)}${flags.length > 1 ? ` +${flags.length - 1}` : ''}</span>` : '')
+    + (issues.length ? `<span class="chip warn" title="${esc(issues.map((x) => x.text).join(' '))}">Check label</span>` : '')
+    + (food.source !== 'common' ? sourceChip(food.source) : '');
   return `<div class="res-item ${i === FS.sel ? 'sel' : ''}" data-i="${i}">
     ${avatar(food)}
     <div style="min-width:0">
@@ -2232,7 +2317,8 @@ function fsBuildResults() {
   const f = FS.filter;
   const isBarcode = /^\d{8,14}$/.test(q.replace(/\s/g, ''));
   if (!q) {
-    const favs = S.favorites.map(findFoodById).filter(Boolean);
+    const favSeen = new Set();
+    const favs = S.favorites.map(findFoodById).filter((x) => x && !favSeen.has(x.id) && favSeen.add(x.id));
     const recents = recentFoods(40).filter((x) => !S.favorites.includes(x.id));
     if (f === 'common') sections.push(['Common foods', COMMON_FOODS.slice(0, 80)]);
     else if (f !== 'cnf' && f !== 'online') {
@@ -2254,11 +2340,11 @@ function fsBuildResults() {
     if ((f === 'all' || f === 'common') && common.length) sections.push(['Common foods', common]);
     if ((f === 'all' || f === 'cnf') && cnf.length) sections.push(['Health Canada', cnf]);
     if ((f === 'all' || f === 'online') && on) {
-      const seen = new Set(mineIds);
-      const usda = on.usda.filter((x) => !seen.has(x.id));
-      const generic = usda.filter((x) => x.dataType !== 'Branded');
-      const caProducts = on.off.filter((x) => x.ca && canada());
-      const branded = [...on.off.filter((x) => !(x.ca && canada())), ...usda.filter((x) => x.dataType === 'Branded')];
+      // Ranked like local results, with duplicates (same barcode or name + brand) merged away.
+      const generic = rankOnline(on.usda.filter((x) => x.dataType !== 'Branded'), q, mineIds);
+      const products = rankOnline([...on.off, ...on.usda.filter((x) => x.dataType === 'Branded')], q, mineIds);
+      const caProducts = products.filter((x) => x.ca && canada());
+      const branded = products.filter((x) => !(x.ca && canada()));
       const lim = f === 'online' ? 60 : 20;
       if (caProducts.length) sections.push(['Canadian Products', caProducts.slice(0, lim)]);
       if (generic.length) sections.push(['USDA', generic.slice(0, f === 'online' ? 40 : 12)]);
@@ -2289,7 +2375,8 @@ function fsBuildResults() {
   if (q && f !== 'mine' && f !== 'common' && f !== 'cnf') {
     if (FS.loading) html += `<div class="res-section">Searching online<span class="line"></span></div>${'<div class="skel"><i style="width:40px;height:40px;border-radius:12px"></i><div><i style="width:70%;height:12px"></i><i style="width:45%;height:10px;margin-top:8px"></i></div><i style="width:40px;height:14px"></i></div>'.repeat(3)}`;
     else if (FS.online && FS.onlineQ === q) {
-      const errs = [FS.online.usdaErr && `USDA: ${FS.online.usdaErr}`, FS.online.offErr && `Open Food Facts: ${FS.online.offErr}`].filter(Boolean);
+      const offline = FS.online.usdaErr && FS.online.offErr && /offline/.test(FS.online.usdaErr) && /offline/.test(FS.online.offErr);
+      const errs = offline ? ['You seem to be offline. Showing your foods and the built-in list.'] : [FS.online.usdaErr && `USDA: ${FS.online.usdaErr}`, FS.online.offErr && `Open Food Facts: ${FS.online.offErr}`].filter(Boolean);
       if (errs.length) html += `<div class="res-note">${icon('info', 'width=16 height=16')}<span>${errs.map(esc).join('<br>')}</span></div>`;
       if (!FS.online.usda.length && !FS.online.off.length && !errs.length) html += '<div class="res-note">No online matches.</div>';
     } else if (q.length >= 2) html += `<div class="res-note"><button class="btn btn-sm" data-online>${icon('search')}Search online databases</button><span>or press <kbd>Enter</kbd></span></div>`;
@@ -2454,7 +2541,14 @@ function fsRenderDetail() {
     ${food.packageSize ? `<div class="muted small">Package: ${esc(food.packageSize)}</div>` : ''}
     ${food.retrievedAt ? `<div class="muted xs">Retrieved ${esc(new Date(food.retrievedAt).toLocaleDateString())} from ${esc(SOURCE_LABEL[food.source] || food.source)}</div>` : ''}
     ${food.energyEstimated ? `<div class="heads-up">${icon('info')}<span>Calories estimated from the reported protein, fat and carbs. Check the package label.</span></div>` : ''}
-    ${food.energyInconsistent ? `<div class="heads-up over">${icon('info')}<span>Reported calories differ substantially from the macros. Check the package label.</span></div>` : ''}
+    ${(() => {
+      const issues = foodIssues(food);
+      if (!issues.length) return '';
+      const canFix = food.source !== 'recipe';
+      return `<div class="heads-up over">${icon('info')}<span><b>Check the label.</b> ${issues.map((x) => esc(x.text)).join(' ')}${canFix ? ` <button class="btn btn-sm" id="fdFixLabel" type="button" style="margin-left:4px">${food.source === 'custom' ? 'Edit values' : 'Fix with label values'}</button>` : ''}</span></div>`;
+    })()}
+    ${customVersionsOf(food).slice(0, 1).map((mine) => `<div class="heads-up">${icon('copy')}<span>You saved your own version: <b>${esc(mine.name)}</b>. <button class="btn btn-sm" id="fdUseMine" type="button">Use mine</button> <button class="btn btn-sm" id="fdAlwaysMine" type="button" title="Show your version instead of this one in search, favourites and barcode scans">Always use mine</button></span></div>`).join('')}
+    ${food.filledFrom ? `<div class="muted xs">Missing values filled from ${esc(SOURCE_LABEL[food.filledFrom.source] || food.filledFrom.source)}: ${food.filledFrom.keys.map((k) => esc(NUT[k]?.label || k).toLowerCase()).join(', ')}.</div>` : ''}
     ${food.servingWarning ? `<div class="heads-up">${icon('info')}<span>${esc(food.servingWarning)} Use a weighed amount in grams.</span></div>` : ''}
     ${food.estimatedNutrients?.length ? `<div class="heads-up">${icon('info')}<span>Some vitamins and minerals are estimated from ${esc(food.enrichedFrom || 'a similar food')}; they are excluded from data coverage.</span></div>` : ''}
     ${foodFlags(food).map((x) => `<div class="heads-up over">${icon('info')}<span>May contain <b>${esc(x.label.toLowerCase())}</b> — ${x.why}. Check the label.</span></div>`).join('')}
@@ -2479,13 +2573,14 @@ function fsRenderDetail() {
     const g = (s?.g || 0) * (FS.qty || 0);
     const n = {};
     for (const k of NKEYS) n[k] = food.n[k] == null ? null : (food.n[k] * g) / 100;
-    const d1 = (x) => fmt(x, x < 10 && x % 1 ? 1 : 0);
+    const miss = new Set(food.missing || []);
+    const d1 = (x, k) => (miss.has(k) ? '<span title="Not reported by the source">—</span>' : fmt(x, x < 10 && x % 1 ? 1 : 0));
     $('#fdDyn', el).innerHTML = `
       <div class="detail-macros">
         <div style="--c:var(--cal)"><b class="c-cal">${fmt(n.kcal)}</b><span>kcal</span></div>
-        <div style="--c:var(--pro)"><b>${d1(n.p)}</b><span>Protein</span></div>
-        <div style="--c:var(--fat)"><b>${d1(n.f)}</b><span>Fat</span></div>
-        <div style="--c:var(--carb)"><b>${d1(n.c)}</b><span>Carbs</span></div>
+        <div style="--c:var(--pro)"><b>${d1(n.p, 'p')}</b><span>Protein</span></div>
+        <div style="--c:var(--fat)"><b>${d1(n.f, 'f')}</b><span>Fat</span></div>
+        <div style="--c:var(--carb)"><b>${d1(n.c, 'c')}</b><span>Carbs</span></div>
       </div>
       <div class="mt">${splitBar(n)}</div>
       <div class="muted xs mt-s">${fmt(g, g % 1 ? 1 : 0)} g total · ${fmt((n.kcal / (targets(FS.date).kcal || 1)) * 100)}% of your daily calories</div>
@@ -2528,6 +2623,18 @@ function fsRenderDetail() {
     if (own && own.recipe) { openRecipeModal(own); return; }
     if (own) openCustomFoodModal(own, { servingIdx: FS.servingIdx, entry, entryDate: FS.date, onSave: after });
     else openCustomFoodModal(null, { base: food, servingIdx: FS.servingIdx, entry, entryDate: FS.date, onSave: after });
+  });
+  const fix = $('#fdFixLabel', el);
+  if (fix) fix.addEventListener('click', () => $('#fdCustom', el).click());
+  const mine = customVersionsOf(food)[0];
+  const useMine = $('#fdUseMine', el), alwaysMine = $('#fdAlwaysMine', el);
+  if (useMine && mine) useMine.addEventListener('click', () => fsSelect(mine));
+  if (alwaysMine && mine) alwaysMine.addEventListener('click', () => {
+    supersede(mine, food);
+    save();
+    toast(`“${mine.name}” now replaces the original`, { icon: 'check' });
+    if (FS.tab === 'search') fsBuildResults();
+    fsSelect(mine);
   });
   $('#fdFav', el).addEventListener('click', () => {
     const i = S.favorites.indexOf(food.id);
@@ -2671,7 +2778,9 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
     serv = pick >= 0 ? src.servings[pick] : { label: '100 g', g: 100 };
   }
   const round2 = (v) => Math.round(v * 100) / 100;
-  const per = (k) => (src && src.n[k] != null ? round2((src.n[k] * serv.g) / 100) : '');
+  // Values the source never reported start blank, so the label value gets typed in rather than a fake 0.
+  const per = (k) => (src && src.n[k] != null && !(src.missing || []).includes(k) ? round2((src.n[k] * serv.g) / 100) : '');
+  const startUnit = src && src.volumeMl ? 'ml' : 'g';
   const nf = (id, label, unit, cls = '') => `<label class="field"><span class="field-label ${cls}">${label}</span><div class="input-suffix"><input class="input num" id="cf_${id}" type="number" min="0" step="any" value="${per(id)}"><span>${unit}</span></div></label>`;
   const usedIn = existing ? Object.values(S.log).reduce((s, list) => s + list.filter((e) => !e.quick && e.food.id === existing.id).length, 0) : 0;
   const adjustments = [];
@@ -2679,14 +2788,17 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
   const m = openModal(`
     <div class="modal-head"><h2>${title}</h2><div class="spacer"></div><button class="icon-btn ghost" data-close>${icon('x')}</button></div>
     <div class="modal-body">
-      ${base ? `<div class="banner" style="margin-bottom:16px"><div class="ic">${icon('copy')}</div><div style="flex:1"><b>Based on ${esc(base.name)}</b> <span>· ${SOURCE_LABEL[base.source] || base.source}. Your version is saved as a new food; the original stays unchanged.</span></div></div>` : ''}
+      ${base ? `<div class="banner" style="margin-bottom:10px"><div class="ic">${icon('copy')}</div><div style="flex:1"><b>Based on ${esc(base.name)}</b> <span>· ${SOURCE_LABEL[base.source] || base.source}. Your version is saved as a new food; the original's data isn't changed.</span></div></div>
+        <label class="check" style="margin-bottom:14px"><input type="checkbox" id="cfSupersede" checked><span>Use my version instead of the original in search, favourites and barcode scans</span></label>` : ''}
+      ${base && foodIssues(base).length ? `<div class="heads-up over" style="margin-bottom:14px">${icon('info')}<span>${foodIssues(base).map((x) => esc(x.text)).join(' ')} Copy the values from the package label below.</span></div>` : ''}
       ${existing && existing.basedOn ? `<div class="muted small" style="margin-bottom:12px">Customized from ${esc(existing.basedOn.name)}${existing.note ? ` · ${esc(existing.note)}` : ''}</div>` : ''}
       <div class="form-grid">
         <label class="field full"><span class="field-label">Name</span><input class="input" id="cfName" value="${esc(existing ? existing.name : base ? base.name : '')}" placeholder="e.g. PC Blue Menu Protein Bar"></label>
         <label class="field"><span class="field-label">Brand</span><input class="input" id="cfBrand" value="${esc(src && src.source !== 'cnf' ? src.brand || '' : '')}" placeholder="Optional"></label>
-        <label class="field"><span class="field-label">Barcode</span><input class="input num" id="cfBarcode" value="${esc(existing ? existing.barcode || '' : barcode)}" inputmode="numeric" placeholder="Optional"></label>
+        <label class="field"><span class="field-label">Barcode</span><input class="input num" id="cfBarcode" value="${esc(existing ? existing.barcode || '' : barcode || (base && base.barcode) || '')}" inputmode="numeric" placeholder="Optional"></label>
         <label class="field"><span class="field-label">Serving name</span><input class="input" id="cfServName" value="${esc(serv.label.replace(/^serving \((.*)\)$/, '$1'))}" placeholder="1 bar"></label>
-        <label class="field"><span class="field-label">Serving size</span><div class="input-suffix"><input class="input num" id="cfServG" type="number" min="0" step="any" value="${round2(serv.g)}"><span>g / ml</span></div></label>
+        <label class="field"><span class="field-label">Serving size</span><div class="row" style="gap:6px"><input class="input num" id="cfServG" type="number" min="0" step="any" value="${round2(src && src.volumeMl ? src.volumeMl : serv.g)}" style="flex:1"><select class="input" id="cfServU" style="width:72px"><option value="g" ${startUnit === 'g' ? 'selected' : ''}>g</option><option value="ml" ${startUnit === 'ml' ? 'selected' : ''}>ml</option></select></div></label>
+        <div class="muted xs full hidden" id="cfMlNote">Volume is counted as 1 g per ml (water). For powders, oils or syrups, use the grams printed on the label for accuracy.</div>
       </div>
       <div class="adjust mt">
         <div class="row wrap" style="gap:8px">
@@ -2740,13 +2852,20 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
     applyAdjust('sod', pct);
     if (base && !existing) $('#cfName', m).value = `${base.name} (${pct === -41 ? 'drained & rinsed' : 'drained'})`;
   }));
-  (base ? $('#cfAdjPct', m) : $('#cfName', m)).focus();
+  const mlNote = () => $('#cfMlNote', m).classList.toggle('hidden', $('#cfServU', m).value !== 'ml');
+  $('#cfServU', m).addEventListener('change', mlNote);
+  mlNote();
+  (base ? (foodIssues(base).length ? $('#cfServG', m) : $('#cfAdjPct', m)) : $('#cfName', m)).focus();
 
   $('#cfSave', m).onclick = () => {
     const name = $('#cfName', m).value.trim();
     const g = parseFloat($('#cfServG', m).value);
+    const unit = $('#cfServU', m).value;
+    const code = $('#cfBarcode', m).value.replace(/\D/g, '');
     if (!name) { toast('Give the food a name', { icon: 'info' }); return; }
-    if (!Number.isFinite(g) || !(g > 0)) { toast('Enter a serving size in grams', { icon: 'info' }); return; }
+    if (!Number.isFinite(g) || !(g > 0)) { toast('Enter a serving size', { icon: 'info' }); return; }
+    if (code && !MacroNutrition.validGtin(code)) { toast('That barcode’s digits don’t check out (likely a typo). Fix it or leave it blank.', { icon: 'info' }); $('#cfBarcode', m).focus(); return; }
+    if (/^(g|ml|oz|grams?)$/i.test($('#cfServName', m).value.trim())) { toast('Give the serving a name like “1 scoop” or “2 tsp” — the unit goes in Serving size', { icon: 'info' }); $('#cfServName', m).focus(); return; }
     const n = {};
     for (const k of NKEYS) {
       const v = $('#cf_' + k, m).value;
@@ -2755,15 +2874,19 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
       else if (MACRO_KEYS.includes(k)) n[k] = 0;
     }
     if (!$('#cf_kcal', m).value) n.kcal = r1(n.p * 4 + n.f * 9 + n.c * 4);
-    const servLabel = $('#cfServName', m).value.trim() || '1 serving';
+    const servName = $('#cfServName', m).value.trim() || '1 serving';
+    const servLabel = unit === 'ml' && !/\bml\b/i.test(servName) ? `${servName} (${round2(g)} ml)` : servName;
     const extra = (src ? src.servings : []).filter((s) => s.label !== servLabel && s.label !== 'g' && s.label !== 'oz' && Math.abs(s.g - g) >= 0.5);
     const food = {
       id: existing ? existing.id : 'custom:' + uid(),
-      source: 'custom', name, brand: $('#cfBrand', m).value.trim(), barcode: $('#cfBarcode', m).value.replace(/\D/g, ''),
+      source: 'custom', name, brand: $('#cfBrand', m).value.trim(), barcode: code,
       n, servings: [{ label: servLabel, g }, ...extra, { label: 'g', g: 1 }, { label: 'oz', g: 28.3495 }],
     };
+    if (unit === 'ml') food.volumeMl = g;
     const basedOn = base ? { id: base.id, name: base.name, source: base.source } : existing && existing.basedOn;
     if (basedOn) food.basedOn = basedOn;
+    if (existing && existing.supersedes) food.supersedes = existing.supersedes;
+    if (base && !existing && $('#cfSupersede', m)?.checked) supersede(food, base);
     const note = [existing && existing.note, ...adjustments].filter(Boolean).join(', ');
     if (note) food.note = note;
     if (existing) {
@@ -3421,7 +3544,7 @@ function renderFoods() {
   const foodTable = () => (list.length ? `<div style="padding:4px 8px 8px"><table class="table"><thead><tr><th>Food</th><th>Serving</th><th class="num">kcal</th><th class="num">Protein</th><th class="num">Fat</th><th class="num">Carbs</th>${foodsTab === 'history' ? '<th class="num">Logged</th>' : ''}<th></th></tr></thead><tbody>
       ${list.map((f) => {
         const ds = defaultServing(f); const s = f.servings[ds.idx]; const g = s.g * ds.qty; const st = S.foodStats[f.id];
-        return `<tr><td><div class="row" style="gap:10px">${avatar(f, 'sm')}<div style="min-width:0"><div class="ellipsis" style="max-width:300px;font-weight:500">${S.favorites.includes(f.id) ? '<span style="color:var(--fat)">★</span> ' : ''}${esc(f.name)}</div><div class="row xs" style="gap:6px;margin-top:2px">${sourceChip(f.source)}<span class="muted">${f.recipe ? `${f.recipe.items.length} ingredients · makes ${f.recipe.yield}` : f.source !== 'cnf' ? esc(f.brand || '') : ''}</span></div></div></div></td>
+        return `<tr><td><div class="row" style="gap:10px">${avatar(f, 'sm')}<div style="min-width:0"><div class="ellipsis" style="max-width:300px;font-weight:500">${S.favorites.includes(f.id) ? '<span style="color:var(--fat)">★</span> ' : ''}${esc(f.name)}</div><div class="row xs" style="gap:6px;margin-top:2px">${sourceChip(f.source)}${foodIssues(f).length ? `<span class="chip warn" title="${esc(foodIssues(f).map((x) => x.text).join(" "))}">Check label</span>` : ""}<span class="muted">${f.recipe ? `${f.recipe.items.length} ingredients · makes ${f.recipe.yield}` : f.source !== 'cnf' ? esc(f.brand || '') : ''}</span></div></div></div></td>
           <td class="muted small">${esc(servingText(f, ds.idx, ds.qty))}</td>
           <td class="num b">${fmt((f.n.kcal * g) / 100)}</td><td class="num">${fmt((f.n.p * g) / 100)} g</td><td class="num">${fmt((f.n.f * g) / 100)} g</td><td class="num">${fmt((f.n.c * g) / 100)} g</td>
           ${foodsTab === 'history' ? `<td class="num muted">${st?.count || 0}×</td>` : ''}
@@ -3785,6 +3908,15 @@ const fmtStamp = (ms) => new Date(ms).toLocaleString(undefined, { weekday: 'shor
 function setSyncIndicator(state) {
   const el = $('#syncInd');
   if (!el) return;
+  const saveFailed = syncState && syncState.error === 'Local save failed';
+  if (saveFailed) {
+    // Shown even without sync: unsaved changes must never look saved.
+    el.classList.remove('hidden');
+    el.className = 'tb-btn sync-ind warn';
+    el.innerHTML = icon('cloudWarn');
+    el.title = 'Couldn’t save your latest changes. MacroTrack keeps retrying; don’t close the app until this clears.';
+    return;
+  }
   if (!syncState || !syncState.enabled || !S.onboarded) { el.classList.add('hidden'); return; }
   el.classList.remove('hidden');
   const st = state === 'pending' ? 'busy' : syncState.error || syncState.available === false ? 'warn' : 'ok';
@@ -4015,16 +4147,39 @@ function renderSettings() {
         const d = await api.importData();
         if (!d) return;
         if (!d.log || !d.weights) throw new Error('Not a MacroTrack backup');
-        await checkpointBeforeReplace();
-        replaceState({ ...d, onboarded: true }, { recover: true }); save(); toast('Backup imported');
+        // Show both versions before replacing anything; the current one is backed up either way.
+        const sum = (x) => ({ device: x.savedByName || 'Imported file', savedAt: x.savedAt || 0, days: Object.keys(x.log || {}).length, weighIns: Object.keys(x.weights || {}).length });
+        const here = { ...sum(S), device: syncState.device || 'This computer', savedAt: S.savedAt || Date.now() };
+        const md = openModal(`<div class="modal-body sync-sheet">
+            <div class="sheet-ic warn">${icon('info')}</div>
+            <h2>Replace your data with this file?</h2>
+            <p class="muted">Everything in MacroTrack will be replaced by the file${syncState.enabled ? ', and the change syncs to your other computers' : ''}. Your current data is backed up first and can be restored from Settings → Restore.</p>
+            <div class="ver-grid">${versionCard('cloud', sum(d), 'Imported File', 'Replace With File')}${versionCard('local', here, 'Current Data', 'Keep Current')}</div>
+          </div>`, { size: 'medium' });
+        md.addEventListener('click', async (ev) => {
+          const b = ev.target.closest('[data-choose]');
+          if (!b) return;
+          if (b.dataset.choose === 'local') { closeModal(); return; }
+          b.disabled = true;
+          try {
+            await checkpointBeforeReplace();
+            await api.sync.backupNow().catch(() => {});
+            closeModal();
+            replaceState({ ...d, onboarded: true }, { recover: true }); save(); toast('Backup imported');
+          } catch (e) { toast('Import failed: ' + e.message, { icon: 'info' }); }
+        });
       } catch (e) { toast('Import failed: ' + e.message, { icon: 'info' }); }
     },
     reset: () => {
       const m = openModal(`<div class="modal-body" style="text-align:center;padding:26px 24px 8px">
           <div style="font-weight:600;font-size:14px;margin-bottom:6px">Erase all MacroTrack data?</div>
-          <div class="muted small" style="line-height:1.5">Your food log, weigh-ins, custom foods and settings will be permanently deleted from this computer. This can’t be undone.</div></div>
+          <div class="muted small" style="line-height:1.5">Your food log, weigh-ins, custom foods and settings will be erased${syncState.enabled ? ` from this computer <b>and from ${esc(syncState.provider || 'your sync folder')}</b>, so your other computers lose them too` : ' from this computer'}. A backup is saved first and can be restored from Settings → Restore.</div></div>
         <div class="modal-foot" style="justify-content:center"><button class="btn" data-close style="min-width:110px">Cancel</button><button class="btn btn-danger-solid" id="rsGo" style="min-width:110px">Erase</button></div>`, { size: 'small' });
-      $('#rsGo', m).onclick = () => { replaceState(DEFAULT_STATE(), { recover: true }); save(); closeModal(); route = 'dashboard'; applyTheme(); render(true); };
+      $('#rsGo', m).onclick = async () => {
+        try { await checkpointBeforeReplace(); } catch (e) { toast(e.message, { icon: 'info' }); return; }
+        await api.sync.backupNow().catch(() => {});
+        replaceState(DEFAULT_STATE(), { recover: true }); save(); closeModal(); route = 'dashboard'; applyTheme(); render(true);
+      };
     },
   };
 }
