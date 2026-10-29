@@ -100,7 +100,7 @@ const DEFAULT_STATE = () => ({
     manual: false, manualTargets: { kcal: 2200, p: 160, c: 220, f: 70 },
     targets: null, lastCheckin: null, initialTDEE: null,
   },
-  log: {}, weights: {}, customFoods: [], foodStats: {}, favorites: [],
+  log: {}, completeDays: {}, weights: {}, customFoods: [], foodStats: {}, favorites: [],
   nutrientTargets: {}, enrich: {}, backfilled: {},
   meals: [], measures: {}, remindLog: {},
 });
@@ -110,32 +110,75 @@ let saveTimer = null;
 let hasDefaultKey = false;
 let syncState = { enabled: false };
 let syncCandidates = [];
+let localDirty = false;
+let saveInFlight = false;
+let activeSave = null;
+let needsRecoveryBackup = false;
+let dataLoadFailed = false;
+let saveEpoch = 0;
 function save() {
   dataVer++;
+  localDirty = true;
   clearTimeout(saveTimer);
   setSyncIndicator('pending');
-  saveTimer = setTimeout(async () => {
-    saveTimer = null;
-    try {
-      const st = await api.save(S);
-      if (st && typeof st === 'object') {
-        syncState = st;
-        if (st.savedAt) S.savedAt = st.savedAt;
-        if (st.remote) handleRemoteChange(st.remote, true);
-      }
-    } catch { /* local write failed — keep going, next save retries */ }
-    setSyncIndicator();
-  }, 250);
+  saveTimer = setTimeout(flushSave, 250);
 }
-window.addEventListener('beforeunload', () => { if (saveTimer) { clearTimeout(saveTimer); api.save(S); } });
+async function flushSave() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (!localDirty || saveInFlight) return;
+  if (dataLoadFailed && !needsRecoveryBackup) { toast('Saving is paused to protect unreadable data. Import or restore a backup first.', { icon: 'info' }); return; }
+  saveInFlight = true;
+  const ver = dataVer, epoch = saveEpoch, replace = needsRecoveryBackup;
+  try {
+    activeSave = api.save(S, { replace });
+    const st = await activeSave;
+    if (epoch !== saveEpoch) return;
+    if (st && typeof st === 'object') {
+      syncState = st;
+      if (st.savedAt) S.savedAt = st.savedAt;
+      if (replace) { needsRecoveryBackup = false; dataLoadFailed = false; }
+      if (ver === dataVer) localDirty = false;
+      if (st.remote) handleRemoteChange(st.remote, true);
+    }
+  } catch (error) {
+    if (epoch === saveEpoch) {
+      syncState = { ...syncState, error: 'Local save failed' };
+      toast('Could not save your changes: ' + String(error.message || error), { icon: 'info' });
+    }
+  } finally {
+    saveInFlight = false;
+    activeSave = null;
+    if (localDirty && (epoch !== saveEpoch || ver !== dataVer)) saveTimer = setTimeout(flushSave, 0);
+    setSyncIndicator();
+  }
+}
+async function checkpointBeforeReplace() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (activeSave) await activeSave.catch(() => {});
+  if (localDirty && !dataLoadFailed) await flushSave();
+  if (localDirty && !dataLoadFailed) throw new Error('Save your current changes before replacing this version.');
+}
+window.addEventListener('beforeunload', (event) => {
+  if (!localDirty && !saveInFlight) return;
+  clearTimeout(saveTimer); saveTimer = null;
+  const result = api.saveSync(S, { replace: needsRecoveryBackup });
+  if (!result.ok) {
+    event.preventDefault(); event.returnValue = false;
+    toast('Could not save. The window will stay open: ' + result.error, { icon: 'info' });
+  } else { localDirty = false; needsRecoveryBackup = false; }
+});
 
 function hydrate(d) {
   const base = DEFAULT_STATE();
   if (!d || typeof d !== 'object') return base;
   return {
     ...base, ...d,
+    completeDays: { ...base.completeDays, ...(d.completeDays || {}) },
     profile: { ...base.profile, ...(d.profile || {}) },
-    settings: { ...base.settings, ...(d.settings || {}) },
+    settings: { ...base.settings, ...(d.settings || {}), reminders: {
+      weigh: { ...base.settings.reminders.weigh, ...(d.settings?.reminders?.weigh || {}) },
+      log: { ...base.settings.reminders.log, ...(d.settings?.reminders?.log || {}) },
+    } },
     goals: { ...base.goals, ...(d.goals || {}), manualTargets: { ...base.goals.manualTargets, ...((d.goals || {}).manualTargets || {}) } },
   };
 }
@@ -216,7 +259,9 @@ function dayTotals(k) {
   for (const e of S.log[k] || []) { const n = entryN(e); for (const x of NKEYS) t[x] += n[x]; }
   return t;
 }
-const hasNutrient = (e, k) => (e.quick ? QUICK_KEYS.includes(k) && e[k] != null && e[k] !== '' : e.food.n[k] != null);
+const hasNutrient = (e, k) => (e.quick ? QUICK_KEYS.includes(k) && e[k] != null && e[k] !== '' : e.food.n[k] != null && !(e.food.estimatedNutrients || []).includes(k) && !(e.food.source === 'common' && S.enrich[e.food.id]?.legacyN?.[k] != null) && !(e.food.source === 'common' && S.enrich[e.food.id]?.matchVersion !== 2 && S.enrich[e.food.id]?.n?.[k] != null));
+const isComplete = (k) => S.completeDays?.[k] === true;
+const REPORT_COVERAGE = 0.8;
 
 /** Daily-average totals for a set of days, plus how much of the calories eaten had data for each nutrient. */
 function nutrientStats(days) {
@@ -300,9 +345,11 @@ function nutrientState(t, v) {
 /* ---- built-in foods: attach micronutrients from the best-matching USDA generic food ---- */
 function applyEnrichment(food) {
   const en = S.enrich[food.id];
-  if (!en || !en.n) return food;
-  for (const [k, v] of Object.entries(en.n)) if (food.n[k] == null) food.n[k] = v;
+  if (!en || en.matchVersion !== 2 || !en.n) return food;
+  const applied = [];
+  for (const [k, v] of Object.entries(en.n)) if (food.n[k] == null) { food.n[k] = v; applied.push(k); }
   food.enrichedFrom = en.match;
+  food.estimatedNutrients = [...new Set([...(food.estimatedNutrients || []), ...applied])];
   return food;
 }
 function bestUsdaMatch(food, cands) {
@@ -311,9 +358,10 @@ function bestUsdaMatch(food, cands) {
   for (const c of cands) {
     if (!c.n || !c.n.kcal) continue;
     const kr = c.n.kcal / Math.max(food.n.kcal, 1);
-    if (food.n.kcal > 20 && (kr < 0.75 || kr > 1.33)) continue;
-    if (food.n.p > 3 && (c.n.p / food.n.p < 0.6 || c.n.p / food.n.p > 1.6)) continue;
+    if (food.n.kcal > 20 && (kr < 0.9 || kr > 1.1)) continue;
+    if (food.n.p > 3 && (c.n.p / food.n.p < 0.8 || c.n.p / food.n.p > 1.25)) continue;
     const ct = toks(c.name);
+    if (!qt.every((t) => ct.includes(t))) continue;
     let s = 0;
     for (const t of qt) s += ct.includes(t) ? 2 : ct.some((w) => w.startsWith(t) || t.startsWith(w)) ? 1 : 0;
     s -= Math.abs(1 - kr) * 4 + ct.length * 0.08;
@@ -324,14 +372,15 @@ function bestUsdaMatch(food, cands) {
 const enrichInFlight = new Map();
 function enrichCommon(food) {
   if (food.source !== 'common') return Promise.resolve(food);
-  if (S.enrich[food.id]) return Promise.resolve(applyEnrichment(food));
+  if (S.enrich[food.id]?.matchVersion === 2) return Promise.resolve(applyEnrichment(food));
   if (enrichInFlight.has(food.id)) return enrichInFlight.get(food.id);
   const q = food.name.replace(/\(.*?\)/g, '').replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
   const p = api.usdaGeneric(q, S.settings.usdaKey).then((cands) => {
     const m = bestUsdaMatch(food, cands);
     const n = {};
     if (m) for (const k of MICRO_KEYS) if (m.n[k] != null && food.n[k] == null) n[k] = m.n[k];
-    S.enrich[food.id] = m ? { n, match: m.name } : { none: true };
+    const legacyN = S.enrich[food.id]?.legacyN || (S.enrich[food.id]?.matchVersion !== 2 ? S.enrich[food.id]?.n : null);
+    S.enrich[food.id] = m ? { n, match: m.name, matchId: m.id, matchVersion: 2, ...(legacyN ? { legacyN } : {}) } : { none: true, matchVersion: 2, ...(legacyN ? { legacyN } : {}) };
     save();
     return applyEnrichment(food);
   }).finally(() => enrichInFlight.delete(food.id));
@@ -380,15 +429,15 @@ async function runBackfill() {
       try {
         const fresh = await fetchMicros(entries[0].food);
         if (fresh) {
-          // keep the logged macros; replace everything else with the source's full profile
-          const update = (n) => {
-            const keepFib = entries[0].food.source === 'common' ? n.fib : undefined;
-            for (const k of MICRO_KEYS) delete n[k];
-            for (const k of MICRO_KEYS) if (fresh[k] != null) n[k] = fresh[k];
-            if (keepFib != null && n.fib == null) n.fib = keepFib;
+          // Keep logged macros and reported micronutrients. A common-food match remains an estimate.
+          const update = (food) => {
+            for (const k of MICRO_KEYS) if (fresh[k] != null && food.n[k] == null) {
+              food.n[k] = fresh[k];
+              if (id.startsWith('common:')) food.estimatedNutrients = [...new Set([...(food.estimatedNutrients || []), k])];
+            }
           };
-          for (const e of entries) update(e.food.n);
-          if (S.foodStats[id] && S.foodStats[id].food) update(S.foodStats[id].food.n);
+          for (const e of entries) update(e.food);
+          if (S.foodStats[id] && S.foodStats[id].food) update(S.foodStats[id].food);
         }
         S.backfilled[id] = true;
       } catch { /* network problem: leave it for next time */ }
@@ -424,11 +473,11 @@ function bmrInfo(kg) {
   return { v: Math.round(10 * kg + 6.25 * S.profile.heightCm - 5 * age() + (S.profile.sex === 'female' ? -161 : 5)), formula: 'Mifflin-St Jeor' };
 }
 function latestWeight() {
-  const ks = Object.keys(S.weights).sort();
+  const ks = Object.keys(S.weights).filter((k) => k <= today() && Number.isFinite(S.weights[k]) && S.weights[k] > 0).sort();
   return ks.length ? S.weights[ks[ks.length - 1]] : null;
 }
 function firstWeight() {
-  const ks = Object.keys(S.weights).sort();
+  const ks = Object.keys(S.weights).filter((k) => k <= today() && Number.isFinite(S.weights[k]) && S.weights[k] > 0).sort();
   return ks.length ? S.weights[ks[0]] : null;
 }
 function estimateTDEE(kg) {
@@ -440,7 +489,7 @@ function analytics() {
   if (memo.ver === dataVer && memo.day === today()) return memo;
   const td = today();
   // trend weight: EMA (α = 0.1) over daily weights, linearly interpolated between weigh-ins
-  const ws = Object.entries(S.weights).filter(([, v]) => v > 0).sort(([a], [b]) => (a < b ? -1 : 1));
+  const ws = Object.entries(S.weights).filter(([k, v]) => k <= td && Number.isFinite(v) && v > 0).sort(([a], [b]) => (a < b ? -1 : 1));
   const trend = new Map();
   const trendArr = [];
   if (ws.length) {
@@ -460,7 +509,7 @@ function analytics() {
     }
   }
   const intake = new Map();
-  for (const k of Object.keys(S.log)) if (isLogged(k)) intake.set(k, dayTotals(k).kcal);
+  for (const k of Object.keys(S.completeDays || {})) if (k < td && isComplete(k)) intake.set(k, dayTotals(k).kcal);
 
   // adaptive expenditure: nudge toward (avg intake − energy stored in trend change) each day
   const E0 = S.goals.initialTDEE || estimateTDEE(ws.length ? ws[0][1] : null);
@@ -471,21 +520,23 @@ function analytics() {
   const expArr = [];
   let E = E0;
   const WIN = 14;
-  for (let k = start; k < td; k = addDays(k, 1)) {
+  for (let k = start; k <= td; k = addDays(k, 1)) {
     if (trend.has(k) && firstTrend) {
       const wStart = addDays(k, -(WIN - 1));
-      let n = 0, sum = 0;
-      for (let j = wStart; j <= k; j = addDays(j, 1)) if (intake.has(j)) { n++; sum += intake.get(j); }
-      const tKey = wStart >= firstTrend ? wStart : firstTrend;
-      const span = daysBetween(tKey, k);
-      if (n >= 4 && span >= 6) {
-        const raw = clamp(sum / n - ((trend.get(k) - trend.get(tKey)) * 7700) / span, 900, 6500);
-        E += 0.1 * (n / WIN) * (raw - E);
+      const recentWeights = ws.filter(([day]) => day >= wStart && day <= k);
+      if (recentWeights.length >= 2) {
+        const from = recentWeights[0][0], to = recentWeights.at(-1)[0];
+        const span = daysBetween(from, to);
+        let n = 0, sum = 0;
+        for (let j = from; j <= to; j = addDays(j, 1)) if (intake.has(j)) { n++; sum += intake.get(j); }
+        if (n >= 4 && span >= 6) {
+          const raw = clamp(sum / n - ((trend.get(to) - trend.get(from)) * 7700) / span, 900, 6500);
+          E += 0.1 * (n / WIN) * (raw - E);
+        }
       }
     }
     expArr.push({ k, E });
   }
-  expArr.push({ k: td, E });
   const trendNow = trendArr.length ? trend.get(td) ?? trendArr[trendArr.length - 1].t : null;
   memo = { ver: dataVer, day: td, trend, trendArr, intake, expArr, E: Math.round(E), E0, trendNow };
   return memo;
@@ -563,6 +614,13 @@ function targets(dateKey) {
 function checkinDue() {
   if (S.goals.manual) return false;
   return !S.goals.lastCheckin || daysBetween(S.goals.lastCheckin, today()) >= 7;
+}
+function checkinQuality() {
+  const td = today(), start = addDays(td, -14);
+  const weighIns = Object.keys(S.weights).filter((k) => k >= start && k <= td && Number.isFinite(S.weights[k]) && S.weights[k] > 0).sort();
+  const from = weighIns[0], to = weighIns.at(-1);
+  const days = Object.keys(S.completeDays || {}).filter((k) => k >= start && k < td && isComplete(k) && (!from || (k >= from && k <= to)));
+  return { days: days.length, weighIns: weighIns.length, ready: days.length >= 4 && weighIns.length >= 2 && daysBetween(weighIns[0], weighIns.at(-1)) >= 6 };
 }
 
 /* ---------------- food glyph ---------------- */
@@ -668,6 +726,9 @@ function snapshot(food) {
   if (allergens && allergens.length) out.allergens = [...allergens];
   if (basedOn) out.basedOn = basedOn;
   if (note) out.note = note;
+  for (const key of ['packageSize', 'retrievedAt', 'energyEstimated', 'energyInconsistent', 'servingWarning', 'enrichedFrom', 'estimatedNutrients']) {
+    if (food[key] != null) out[key] = Array.isArray(food[key]) ? [...food[key]] : food[key];
+  }
   return out;
 }
 function defaultServing(food) {
@@ -688,7 +749,7 @@ function servingText(food, idx, qty) {
   return `${fmt(qty, qty % 1 ? 2 : 0)} × ${s.label}`;
 }
 const SOURCE_LABEL = { common: 'Common', usda: 'USDA', off: 'Open Food Facts', custom: 'Custom', cnf: 'Health Canada', recipe: 'Recipe' };
-const sourceChip = (src) => `<span class="chip ${src}">${SOURCE_LABEL[src] || src}</span>`;
+const sourceChip = (src) => `<span class="chip ${Object.hasOwn(SOURCE_LABEL, src) ? esc(src) : ''}">${esc(SOURCE_LABEL[src] || src)}</span>`;
 
 /* Canadian Nutrient File: name list loaded lazily, nutrients fetched on select */
 let cnfFoods = null;
@@ -723,15 +784,15 @@ async function searchOnline(q) {
     usdaErr: usda.status === 'rejected' ? clean(usda.reason) : null,
     offErr: off.status === 'rejected' ? clean(off.reason) : null,
   };
-  if (!res.usdaErr || !res.offErr) onlineCache.set(key, res);
+  if (!res.usdaErr && !res.offErr) onlineCache.set(key, res);
   return res;
 }
 async function lookupBarcode(raw) {
   const code = String(raw).replace(/\D/g, '');
-  if (code.length < 6) return { food: null, code, err: 'Barcodes are usually 8, 12 or 13 digits.' };
-  const strip = (s) => String(s || '').replace(/^0+/, '');
-  const local = myFoods().find((f) => f.barcode && strip(f.barcode) === strip(code));
-  if (local) return { food: local, code };
+  if (!MacroNutrition.validGtin(code)) return { food: null, code, err: 'Enter a valid 8, 12, 13 or 14 digit barcode.' };
+  const local = myFoods().filter((f) => f.barcode && MacroNutrition.sameGtin(f.barcode, code));
+  if (local.length > 1) return { food: null, matches: local, code };
+  if (local.length) return { food: local[0], code };
   if (barcodeCache.has(code)) return { food: barcodeCache.get(code), code };
   let food = null, err = null;
   try { food = await api.offBarcode(code); } catch (e) { err = e.message; }
@@ -745,13 +806,14 @@ function bumpStats(food, servingLabel, qty) {
   const st = S.foodStats[food.id] || { count: 0 };
   S.foodStats[food.id] = { ...st, count: st.count + 1, last: Date.now(), food: snapshot(food), servingLabel, qty };
 }
-function addEntry(date, entry) { (S.log[date] = S.log[date] || []).push(entry); save(); }
+function addEntry(date, entry) { (S.log[date] = S.log[date] || []).push(entry); delete S.completeDays[date]; save(); }
 function removeEntry(date, id) {
   const list = S.log[date] || [];
   const i = list.findIndex((e) => e.id === id);
   if (i < 0) return null;
   const [e] = list.splice(i, 1);
   if (!list.length) delete S.log[date];
+  delete S.completeDays[date];
   save();
   return e;
 }
@@ -902,7 +964,7 @@ function quickActions(anchor) {
 }
 
 /* ---------------- About, shortcuts, context menus ---------------- */
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.6.2';
 function openAboutSheet() {
   openModal(`<div class="about">
       <button class="icon-btn about-x" data-close>${icon('x')}</button>
@@ -914,7 +976,7 @@ function openAboutSheet() {
         <div><b>Food data</b><span>Health Canada · Canadian Nutrient File<br>USDA FoodData Central<br>Open Food Facts (ODbL)</span></div>
         <div><b>Open source</b><span>Electron · Inter typeface (OFL)<br>ZXing barcode reader (Apache 2.0)</span></div>
       </div>
-      <div class="muted xs">Your data is stored only on this computer.</div>
+      <div class="muted xs">Your data is stored on this computer; optional sync mirrors it to your chosen folder.</div>
       <div class="row" style="justify-content:center;margin-top:14px"><button class="btn" data-shortcuts>Keyboard Shortcuts</button><button class="btn btn-primary" data-close>Done</button></div>
     </div>`, { size: 'small' }).addEventListener('click', (e) => { if (e.target.closest('[data-shortcuts]')) { closeModal(); openShortcutsSheet(); } });
 }
@@ -1166,7 +1228,7 @@ function nutrientTable(n, { cov = null, foodMode = false } = {}) {
   const row = (k, cls = '') => {
     const v = val(k);
     const t = tv(k);
-    const st = T[k] && v != null ? nutrientState(T[k], v) : '';
+    const st = T[k] && v != null && (!cov || cov[k] >= REPORT_COVERAGE) ? nutrientState(T[k], v) : '';
     return `<tr class="${cls}"><td>${NUT[k].label}</td><td>${v == null ? '—' : `${fmtN(k, v)} ${NUT[k].unit}`}</td><td class="pct ${st}">${t && v != null ? `${Math.round((v / t) * 100)}%` : ''}</td></tr>`;
   };
   const main = [['kcal', 'major'], ['f', 'major'], ['sat', 'indent'], ['trans', 'indent'], ['om3', 'indent'], ['chol', ''], ['sod', ''], ['c', 'major'], ['fib', 'indent'], ['sug', 'indent'], ['asug', 'indent'], ['p', 'major']];
@@ -1572,6 +1634,9 @@ function renderLog() {
         <div style="flex:1;min-width:0">${macroTiles(t, tg)}</div>
       </div>
     </div>
+    <div class="banner mt"><div class="ic">${icon(isComplete(k) ? 'check' : 'info')}</div>
+      <div style="flex:1"><b>${isComplete(k) ? 'Day marked complete' : 'Was your food log complete?'}</b><span> · Check-ins use only days you confirm. Any food edit reopens the day.</span></div>
+      <button class="btn btn-sm" data-act="completeDay" ${k > today() ? 'disabled' : ''}>${isComplete(k) ? 'Reopen day' : 'Mark complete'}</button></div>
 
     <div class="grid g-main mt">
       <div class="card">
@@ -1638,6 +1703,7 @@ function renderLog() {
   $('#logDatePick').addEventListener('change', (e) => { if (e.target.value) { logDate = e.target.value; render(true); } });
   const find = (id) => (S.log[k] || []).find((e) => e.id === id);
   pageActions = {
+    completeDay: () => { if (isComplete(k)) delete S.completeDays[k]; else if (k <= today()) S.completeDays[k] = true; save(); render(); },
     prev: () => { logSel = null; logDate = addDays(k, -1); render(true); },
     next: () => { logSel = null; logDate = addDays(k, 1); render(true); },
     today: () => { logSel = null; logDate = today(); render(true); },
@@ -1769,19 +1835,19 @@ let nutPeriod = 'day';
 let nutDate = today();
 let nutSel = 'sod';
 
-function nutBar(k, v, t, cov, { sel = false, compact = false } = {}) {
+function nutBar(k, v, t, cov, { sel = false, compact = false, assessable = true } = {}) {
   const st = nutrientState(t, v);
   const pct = t ? (v / t.v) * 100 : 0;
   const known = cov > 0;
-  const status = !t ? '' : !known ? 'No data yet'
+  const status = !t ? '' : !known ? 'No data yet' : !assessable ? 'Complete the day to assess this goal' : cov < REPORT_COVERAGE ? 'Insufficient source data to assess goal'
     : st === 'over' ? (t.type === 'limit' ? `${fmtN(k, v - t.v)} ${NUT[k].unit} over limit` : 'Above upper limit')
       : t.type === 'limit' ? `${fmtN(k, t.v - v)} ${NUT[k].unit} under limit`
         : st === 'met' ? 'Goal met' : `${fmtN(k, t.v - v)} ${NUT[k].unit} to go`;
   return `<div class="nrow ${sel ? 'sel' : ''} ${compact ? 'compact' : ''}" data-nk="${k}">
     <div class="top"><span class="lbl">${NUT[k].label}${t && t.type === 'limit' ? '<span class="tag">Limit</span>' : ''}</span>
       <span class="val"><b>${known ? fmtN(k, v) : '—'}</b><small>${t ? ` / ${fmtN(k, t.v)}` : ''} ${NUT[k].unit}</small></span></div>
-    <div class="nbar ${known ? st : 'none'}"><i style="width:${known ? Math.min(pct, 100) : 0}%"></i></div>
-    <div class="sub"><span class="${st === 'over' ? 'neg' : ''}">${status}</span>${known && cov < 0.95 ? `<span class="cov" title="Share of calories eaten that came from foods reporting ${NUT[k].label}">Data for ${Math.round(cov * 100)}%</span>` : ''}</div>
+    <div class="nbar ${known && assessable && cov >= REPORT_COVERAGE ? st : 'none'}"><i style="width:${known ? Math.min(pct, 100) : 0}%"></i></div>
+    <div class="sub"><span class="${assessable && cov >= REPORT_COVERAGE && st === 'over' ? 'neg' : ''}">${status}</span>${known && cov < 0.95 ? `<span class="cov" title="Share of calories eaten that came from foods reporting ${NUT[k].label}">Data for ${Math.round(cov * 100)}%</span>` : ''}</div>
   </div>`;
 }
 
@@ -1791,23 +1857,23 @@ function pinnedNutrientsCard(day) {
   const pins = (S.settings.pinned || []).filter((k) => NUT[k]);
   return `<div class="card">
     <div class="card-head"><span class="card-title">Nutrients</span><button class="card-link" data-act="nutrients">Show All ${icon('chevR')}</button></div>
-    ${pins.length ? `<div class="nlist plain">${pins.map((k) => nutBar(k, st.avg[k], T[k], st.cov[k], { compact: true })).join('')}</div>` : '<div class="muted small">Pin nutrients from the Nutrients page to see them here.</div>'}
+    ${pins.length ? `<div class="nlist plain">${pins.map((k) => nutBar(k, st.avg[k], T[k], st.cov[k], { compact: true, assessable: isComplete(day) })).join('')}</div>` : '<div class="muted small">Pin nutrients from the Nutrients page to see them here.</div>'}
   </div>`;
 }
 
 /** Week in review: how many logged days stayed under each limit / met each goal. */
 function weekReport(days, T) {
-  const logged = days.filter(isLogged);
+  const logged = days.filter((d) => isLogged(d) && isComplete(d));
   if (!logged.length) return '';
   const per = logged.map((d) => nutrientStats([d]));
   const keys = [...new Set(['sod', 'sat', 'asug', 'fib', 'pot', ...(S.settings.pinned || [])])].filter((k) => T[k]).slice(0, 8);
   const tiles = keys.map((k) => {
     const t = T[k];
-    const withData = per.filter((s) => s.cov[k] > 0);
-    if (!withData.length) return '';
+    const withData = per.filter((s) => s.cov[k] >= REPORT_COVERAGE);
+    if (!withData.length) return `<div class="report-tile"><div class="k">${NUT[k].label}</div><div class="v">—</div><div class="was">Insufficient data</div></div>`;
     const good = withData.filter((s) => (t.type === 'limit' ? s.avg[k] <= t.v : s.avg[k] >= t.v)).length;
     const ratio = good / withData.length;
-    return `<div class="report-tile ${ratio >= 0.85 ? 'good' : ratio >= 0.5 ? 'mid' : 'bad'}"><div class="k">${NUT[k].label}</div><div class="v">${good}<small>/${withData.length} days</small></div><div class="was">${t.type === 'limit' ? 'within limit' : 'goal met'}</div></div>`;
+    return `<div class="report-tile ${ratio >= 0.85 ? 'good' : ratio >= 0.5 ? 'mid' : 'bad'}"><div class="k">${NUT[k].label}</div><div class="v">${good}<small>/${withData.length} days</small></div><div class="was">${t.type === 'limit' ? 'within limit' : 'goal met'} · ${logged.length - withData.length} excluded</div></div>`;
   }).join('');
   return `<div class="card" style="margin-bottom:14px"><div class="card-head"><span class="card-title">Week in Review</span><span class="muted xs">${logged.length} logged day${logged.length === 1 ? '' : 's'}</span></div><div class="report">${tiles}</div></div>`;
 }
@@ -1839,7 +1905,7 @@ function renderNutrients() {
     <div class="grid g-main">
       <div>
         ${NUT_GROUPS.map(([g, keys]) => `<div class="settings-group"><div class="settings-title">${g}</div>
-          <div class="card flush nlist">${keys.map((key) => nutBar(key, st.avg[key], T[key], st.cov[key], { sel: key === k })).join('')}</div></div>`).join('')}
+           <div class="card flush nlist">${keys.map((key) => nutBar(key, st.avg[key], T[key], st.cov[key], { sel: key === k, assessable: days.filter(isLogged).every(isComplete) })).join('')}</div></div>`).join('')}
       </div>
       <div class="ndetail">
         <div class="card">
@@ -2072,6 +2138,7 @@ function fsRenderBody() {
     const submit = () => {
       const p = val('#qaP'), f = val('#qaF'), c = val('#qaC');
       const kcal = $('#qaKcal', m).value === '' ? p * 4 + f * 9 + c * 4 : val('#qaKcal');
+      if ([kcal, p, f, c, val('#qaFib'), val('#qaSod')].some((x) => !Number.isFinite(x) || x < 0)) { toast('Enter nonnegative calories and nutrient amounts', { icon: 'info' }); return; }
       if (!kcal && !p && !f && !c) { toast('Enter calories or macros', { icon: 'info' }); return; }
       const entry = { id: e ? e.id : uid(), quick: true, name: $('#qaName', m).value.trim(), kcal, p, f, c, fib: val('#qaFib'), sod: $('#qaSod', m).value === '' ? undefined : val('#qaSod'), time: $('#qaTime', m).value || nowTime() };
       if (e) removeEntry(FS.date, e.id);
@@ -2267,6 +2334,8 @@ function fsScheduleOnline() {
 
 async function fsRunOnline() {
   if (!FS) return;
+  const context = FS;
+  const request = (FS.onlineRequest || 0) + 1; FS.onlineRequest = request;
   const q = FS.q.trim();
   if (q.length < 2) return;
   if (FS.onlineQ === q && FS.online) return;
@@ -2274,7 +2343,7 @@ async function fsRunOnline() {
   const spin = $('#fsSpin', FS.m); if (spin) spin.classList.remove('hidden');
   fsBuildResults();
   const res = await searchOnline(q);
-  if (!FS || FS.q.trim() !== q) return;
+  if (FS !== context || FS.onlineRequest !== request || FS.q.trim() !== q) return;
   FS.loading = false;
   FS.online = res;
   FS.onlineQ = q;
@@ -2285,15 +2354,19 @@ async function fsRunOnline() {
 }
 
 async function fsDoBarcode() {
+  if (!FS) return;
+  const context = FS;
+  const request = (FS.barcodeRequest || 0) + 1; FS.barcodeRequest = request;
   const code = FS.bc.code.replace(/\D/g, '');
   if (!code) return;
   FS.bc = { code, loading: true, status: '', food: null };
   fsRenderBarcodeStatus();
   const res = await lookupBarcode(code);
-  if (!FS) return;
+  if (FS !== context || FS.barcodeRequest !== request || FS.bc.code !== code) return;
   FS.bc.loading = false;
   FS.bc.food = res.food;
-  FS.bc.status = res.food ? 'found' : res.err && !/HTTP 404/.test(res.err) ? 'error:' + res.err : 'notfound';
+  FS.bc.matches = res.matches || [];
+  FS.bc.status = res.matches?.length ? 'multiple' : res.food ? 'found' : res.err && !/HTTP 404/.test(res.err) ? 'error:' + res.err : 'notfound';
   fsRenderBarcodeStatus();
   if (res.food) fsSelect(res.food);
 }
@@ -2303,6 +2376,10 @@ function fsRenderBarcodeStatus() {
   const st = FS.bc;
   if (st.loading) el.innerHTML = `<div class="row muted"><span class="spinner"></span>Looking up ${esc(st.code)}…</div>`;
   else if (st.status === 'found') el.innerHTML = `<span class="ok-pill">${icon('check')}Found: ${esc(st.food.name)}</span>`;
+  else if (st.status === 'multiple') {
+    el.innerHTML = `<div class="stack"><div class="muted small">Several saved foods use this barcode. Choose the matching product and package.</div>${st.matches.map((f, i) => `<button class="btn btn-sm" data-bc-choice="${i}">${esc(f.name)}${f.brand ? ` · ${esc(f.brand)}` : ''}${f.packageSize ? ` · ${esc(f.packageSize)}` : ''}</button>`).join('')}</div>`;
+    $$('[data-bc-choice]', el).forEach((button) => button.onclick = () => { const food = st.matches[+button.dataset.bcChoice]; st.food = food; st.status = 'found'; fsRenderBarcodeStatus(); fsSelect(food); });
+  }
   else if (st.status === 'notfound' || st.status.startsWith('error')) {
     el.innerHTML = `<div class="stack" style="align-items:center">
       <div class="muted small">${st.status === 'notfound' ? `No product found for <b>${esc(st.code)}</b>.` : esc(st.status.slice(6))}</div>
@@ -2374,6 +2451,12 @@ function fsRenderDetail() {
       <button class="icon-btn" id="fdCustom" title="${food.source === 'custom' ? 'Edit this food' : 'Customize — adjust nutrients and save your own version'}">${icon('edit')}</button>
       <button class="icon-btn" id="fdFav" title="${fav ? 'Remove from favourites' : 'Add to favourites'}" style="${fav ? 'color:var(--fat)' : ''}">${icon('star', fav ? 'fill="currentColor"' : '')}</button>
     </div>
+    ${food.packageSize ? `<div class="muted small">Package: ${esc(food.packageSize)}</div>` : ''}
+    ${food.retrievedAt ? `<div class="muted xs">Retrieved ${esc(new Date(food.retrievedAt).toLocaleDateString())} from ${esc(SOURCE_LABEL[food.source] || food.source)}</div>` : ''}
+    ${food.energyEstimated ? `<div class="heads-up">${icon('info')}<span>Calories estimated from the reported protein, fat and carbs. Check the package label.</span></div>` : ''}
+    ${food.energyInconsistent ? `<div class="heads-up over">${icon('info')}<span>Reported calories differ substantially from the macros. Check the package label.</span></div>` : ''}
+    ${food.servingWarning ? `<div class="heads-up">${icon('info')}<span>${esc(food.servingWarning)} Use a weighed amount in grams.</span></div>` : ''}
+    ${food.estimatedNutrients?.length ? `<div class="heads-up">${icon('info')}<span>Some vitamins and minerals are estimated from ${esc(food.enrichedFrom || 'a similar food')}; they are excluded from data coverage.</span></div>` : ''}
     ${foodFlags(food).map((x) => `<div class="heads-up over">${icon('info')}<span>May contain <b>${esc(x.label.toLowerCase())}</b> — ${x.why}. Check the label.</span></div>`).join('')}
     <div id="fdDyn"></div>
     <div class="qty-row">
@@ -2500,7 +2583,7 @@ function fsLog() {
   const food = FS.food;
   if (!food || !food.n) return;
   const s = food.servings[FS.servingIdx];
-  if (!FS.qty || FS.qty <= 0) { toast('Enter an amount', { icon: 'info' }); return; }
+  if (!Number.isFinite(FS.qty) || FS.qty <= 0) { toast('Enter an amount', { icon: 'info' }); return; }
   const entry = {
     id: FS.edit && !FS.edit.quick ? FS.edit.id : uid(),
     time: FS.time || nowTime(),
@@ -2663,11 +2746,12 @@ function openCustomFoodModal(existing, { barcode = '', onSave, base = null, serv
     const name = $('#cfName', m).value.trim();
     const g = parseFloat($('#cfServG', m).value);
     if (!name) { toast('Give the food a name', { icon: 'info' }); return; }
-    if (!(g > 0)) { toast('Enter a serving size in grams', { icon: 'info' }); return; }
+    if (!Number.isFinite(g) || !(g > 0)) { toast('Enter a serving size in grams', { icon: 'info' }); return; }
     const n = {};
     for (const k of NKEYS) {
       const v = $('#cf_' + k, m).value;
-      if (v !== '') n[k] = Math.round((parseFloat(v) / g) * 100 * 10000) / 10000;
+      if (v !== '' && (!Number.isFinite(Number(v)) || Number(v) < 0)) { toast('Enter a nonnegative number for ' + NUT[k].label, { icon: 'info' }); return; }
+      if (v !== '') n[k] = Math.round((Number(v) / g) * 100 * 10000) / 10000;
       else if (MACRO_KEYS.includes(k)) n[k] = 0;
     }
     if (!$('#cf_kcal', m).value) n.kcal = r1(n.p * 4 + n.f * 9 + n.c * 4);
@@ -3149,9 +3233,8 @@ const SCHEDULE_PRESETS = {
   friSat: { label: 'Higher Fri & Sat', w: [0.95, 0.95, 0.95, 0.95, 1.1, 1.1, 1.0] },
   training: { label: 'Mon / Wed / Fri Training', w: [1.1, 0.93, 1.1, 0.93, 1.1, 0.93, 0.93] },
 };
-function scheduleCard() {
-  const sch = S.goals.schedule || { enabled: false, w: [1, 1, 1, 1, 1, 1, 1] };
-  const base = baseTargets();
+function scheduleCard(g, base) {
+  const sch = g.schedule || { enabled: false, w: [1, 1, 1, 1, 1, 1, 1] };
   const mean = sch.w.reduce((a, b) => a + b, 0) / 7;
   const dayK = sch.w.map((w) => Math.round((base.kcal * w) / mean / 10) * 10);
   const todayIdx = dowIndex(today());
@@ -3174,7 +3257,9 @@ function renderStrategy() {
   const kg = a.trendNow || latestWeight() || 75;
   const g = (draftGoals = draftGoals || JSON.parse(JSON.stringify(S.goals)));
   const cur = targets();
-  const proposed = computeTargets(a.E, kg, g);
+  const quality = checkinQuality();
+  const planningE = quality.ready ? a.E : a.E0;
+  const proposed = computeTargets(planningE, kg, g);
   const wk = weeklyChangeKg(g, kg);
   const due = checkinDue();
   const strip = (x) => JSON.stringify({ ...x, targets: null, lastCheckin: null, initialTDEE: null });
@@ -3214,7 +3299,7 @@ function renderStrategy() {
           <span class="muted small">${S.goals.lastCheckin ? `Last check-in ${dayLabel(S.goals.lastCheckin).toLowerCase()}` : 'No check-ins yet'}</span>
           <div class="spacer"></div>
           ${changed ? '<button class="btn" data-act="reset">Discard</button>' : ''}
-          <button class="btn btn-primary" data-act="apply" ${!changed && !due && !g.manual ? 'disabled' : ''}>${icon(g.manual ? 'check' : 'sparkle')}${g.manual ? 'Save targets' : changed ? 'Apply new program' : due ? 'Run weekly check-in' : 'Up to date'}</button>
+           <button class="btn btn-primary" data-act="apply" ${!changed && (!due || !quality.ready) && !g.manual ? 'disabled' : ''}>${icon(g.manual ? 'check' : 'sparkle')}${g.manual ? 'Save targets' : changed ? 'Apply new program' : due && quality.ready ? 'Run weekly check-in' : due ? 'Check-in needs more data' : 'Up to date'}</button>
         </div>
       </div>
 
@@ -3228,14 +3313,15 @@ function renderStrategy() {
           <div class="grid g-2">${stat('cal', 'Calories', proposed.kcal, 'kcal', cur.kcal)}${stat('pro', 'Protein', proposed.p, 'g', cur.p)}${stat('fat', 'Fat', proposed.f, 'g', cur.f)}${stat('carb', 'Carbs', proposed.c, 'g', cur.c)}</div>
           <div class="divider"></div>
           <div class="stack" style="gap:9px">
-            <div class="row between small"><span class="muted">Expenditure</span><b>${fmt(a.E)} kcal</b></div>
+             <div class="row between small"><span class="muted">Expenditure${quality.ready ? '' : ' · profile estimate'}</span><b>${fmt(planningE)} kcal</b></div>
             <div class="row between small"><span class="muted">Trend weight</span><b>${fmtW(kg)} ${wUnit()}</b></div>
             <div class="row between small"><span class="muted">Expected change</span><b>${wk === 0 ? 'Maintain' : `${signed(wDisp(wk), 2)} ${wUnit()} / week`}</b></div>
           </div>
+          ${!quality.ready ? `<div class="muted small mt">Adaptive check-ins need 4 completed food days in the last 14 days and 2 weigh-ins at least 6 days apart. You have ${quality.days} completed days and ${quality.weighIns} weigh-ins. Program edits use your profile estimate until then.</div>` : ''}
         </div>` : ''}
       </div>
     </div>
-    ${scheduleCard()}
+    ${scheduleCard(g, g.manual ? g.manualTargets : proposed)}
     ${!g.manual && g.type !== 'maintain' ? `<div class="card mt">
       <div class="card-head"><span class="card-title">Projection</span><div class="legend"><span><i style="background:var(--accent)"></i>Trend so far</span><span><i class="dash"></i>Planned path</span>${g.goalWeight ? '<span><i style="background:var(--carb)"></i>Goal</span>' : ''}</div></div>
       <div id="sgChart"></div>
@@ -3275,8 +3361,8 @@ function renderStrategy() {
   const gw = $('#sgGoalW');
   if (gw) gw.addEventListener('change', () => { const v = parseFloat(gw.value); g.goalWeight = v > 0 ? wFromDisp(v) : null; render(); });
   $$('[data-sched]').forEach((inp) => inp.addEventListener('change', () => {
-    const sch = S.goals.schedule;
-    const base = baseTargets().kcal;
+    const sch = g.schedule;
+    const base = (g.manual ? g.manualTargets : proposed).kcal;
     const i = +inp.dataset.sched;
     const v = clamp(parseFloat(inp.value) || base, base * 0.5, base * 1.6);
     const mean = sch.w.reduce((a, b) => a + b, 0) / 7;
@@ -3284,8 +3370,7 @@ function renderStrategy() {
     const others = cur.reduce((s, x, j) => (j === i ? s : s + x), 0);
     const scale = others > 0 ? (base * 7 - v) / others : 1;
     sch.w = cur.map((x, j) => (j === i ? v / base : (x * scale) / base));
-    if (draftGoals) draftGoals.schedule = JSON.parse(JSON.stringify(sch));
-    save(); render();
+    render();
   }));
   const mtUpd = () => { const t = g.manualTargets; const el = $('#mtCalc'); if (el) el.textContent = `Macros add up to ${fmt(t.p * 4 + t.f * 9 + t.c * 4)} kcal.`; };
   $$('[data-mt]').forEach((i) => i.addEventListener('input', () => { g.manualTargets[i.dataset.mt] = parseFloat(i.value) || 0; mtUpd(); }));
@@ -3293,25 +3378,24 @@ function renderStrategy() {
   pageActions = {
     reset: () => { draftGoals = null; render(); },
     schedToggle: () => {
-      const sch = S.goals.schedule || (S.goals.schedule = { enabled: false, w: [1, 1, 1, 1, 1, 1, 1] });
+      const sch = g.schedule || (g.schedule = { enabled: false, w: [1, 1, 1, 1, 1, 1, 1] });
       sch.enabled = !sch.enabled;
-      if (draftGoals) draftGoals.schedule = JSON.parse(JSON.stringify(sch));
-      save(); render();
+      render();
     },
     schedPreset: (el) => {
-      const sch = S.goals.schedule || (S.goals.schedule = { enabled: true, w: [1, 1, 1, 1, 1, 1, 1] });
+      const sch = g.schedule || (g.schedule = { enabled: true, w: [1, 1, 1, 1, 1, 1, 1] });
       sch.w = SCHEDULE_PRESETS[el.dataset.p].w.slice();
       sch.enabled = true;
-      if (draftGoals) draftGoals.schedule = JSON.parse(JSON.stringify(sch));
-      save(); render();
+      render();
     },
     apply: () => {
-      const keep = { lastCheckin: S.goals.lastCheckin, targets: S.goals.targets, initialTDEE: S.goals.initialTDEE, schedule: S.goals.schedule };
+      if (!g.manual && !changed && !quality.ready) { toast('Complete more food days and weigh-ins before checking in', { icon: 'info' }); return; }
+      const keep = { lastCheckin: S.goals.lastCheckin, targets: S.goals.targets, initialTDEE: S.goals.initialTDEE };
       S.goals = { ...g, ...keep };
-      if (!g.manual) { S.goals.targets = computeTargets(a.E, kg, g); S.goals.lastCheckin = today(); }
+      if (!g.manual) { S.goals.targets = computeTargets(planningE, kg, g); if (quality.ready) S.goals.lastCheckin = today(); }
       draftGoals = null;
       save();
-      toast(g.manual ? 'Targets saved' : `Check-in complete · ${fmt(S.goals.targets.kcal)} kcal / day`, { icon: 'sparkle' });
+      toast(g.manual ? 'Targets saved' : quality.ready ? `Check-in complete · ${fmt(S.goals.targets.kcal)} kcal / day` : `Program saved with profile estimate · ${fmt(S.goals.targets.kcal)} kcal / day`, { icon: 'sparkle' });
       render(true);
     },
   };
@@ -3411,7 +3495,7 @@ function renderFoods() {
 /* =========================================================================
    EXPORT & REMINDERS
    ========================================================================= */
-const csvCell = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+const csvCell = (v) => { let s = String(v ?? ''); if (typeof v === 'string' && /^\s*[=+@-]/.test(s)) s = "'" + s; return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 const csvRow = (cells) => cells.map(csvCell).join(',');
 const round2 = (v) => Math.round(v * 100) / 100;
 
@@ -3709,7 +3793,12 @@ function setSyncIndicator(state) {
   el.title = st === 'warn' ? `${syncState.provider}: ${syncState.error || 'folder unavailable'}` : st === 'busy' ? `Saving to ${syncState.provider}…` : `Synced to ${syncState.provider} · ${ago(syncState.lastSyncAt)}`;
 }
 
-function replaceState(data) {
+function replaceState(data, { recover = false } = {}) {
+  clearTimeout(saveTimer); saveTimer = null;
+  saveEpoch++;
+  localDirty = false;
+  needsRecoveryBackup = recover;
+  dataLoadFailed = false;
   S = hydrate(data);
   dataVer++;
   memo = { ver: -1 };
@@ -3721,7 +3810,7 @@ function replaceState(data) {
 let remoteSheetOpen = false;
 async function handleRemoteChange(summary, blocked = false) {
   if (remoteSheetOpen || !summary) return;
-  if (!blocked && !saveTimer) {
+  if (!blocked && !saveTimer && !localDirty && !saveInFlight && !syncState.error) {
     const data = await api.sync.pull();
     if (data) { replaceState(data); toast(`Updated with changes from ${summary.device}`, { icon: 'cloudOk' }); }
     return;
@@ -3752,6 +3841,7 @@ function openConflictSheet({ local, cloud }) {
     b.disabled = true;
     await api.sync.backupNow().catch(() => {});
     if (b.dataset.choose === 'cloud') {
+      await checkpointBeforeReplace();
       const data = await api.sync.pull();
       closeModal();
       if (data) { replaceState(data); toast(`Using the version from ${cloud.device}`, { icon: 'cloudOk' }); }
@@ -3771,14 +3861,14 @@ async function enableSync(dir, provider) {
     const m = openModal(`<div class="modal-body sync-sheet">
         <div class="sheet-ic">${icon('cloudOk')}</div>
         <h2>MacroTrack data found in ${esc(provider)}</h2>
-        <p class="muted">This folder already has MacroTrack data, saved more recently than this computer’s. Which should both copies use?</p>
+        <p class="muted">This folder already has MacroTrack data, which differs from this computer’s. Which should both copies use?</p>
         <div class="ver-grid">${versionCard('cloud', res.cloud, provider, 'Use This Version')}${versionCard('local', res.local || { device: syncState.device, savedAt: 0, days: Object.keys(S.log).length, weighIns: Object.keys(S.weights).length }, 'This Computer', 'Keep This Version')}</div>
       </div>`, { size: 'medium' });
     m.addEventListener('click', async (e) => {
       const b = e.target.closest('[data-choose]');
       if (!b) return;
       await api.sync.backupNow().catch(() => {});
-      if (b.dataset.choose === 'cloud') { const data = await api.sync.pull(); closeModal(); if (data) replaceState(data); }
+      if (b.dataset.choose === 'cloud') { await checkpointBeforeReplace(); const data = await api.sync.pull(); closeModal(); if (data) replaceState(data); }
       else { await api.sync.keepLocal(); closeModal(); save(); }
       toast(`Sync is on · ${provider}`, { icon: 'cloudOk' });
     });
@@ -3822,9 +3912,10 @@ async function openRestoreSheet() {
     const item = list[+b.dataset.restore];
     const data = await api.sync.readBackup(item.file);
     if (!data || !data.log) { toast('That backup couldn’t be read', { icon: 'info' }); return; }
+    await checkpointBeforeReplace();
     await api.sync.backupNow().catch(() => {});
     closeModal();
-    replaceState({ ...data, onboarded: true });
+    replaceState({ ...data, onboarded: true }, { recover: true });
     save();
     toast(`Restored backup from ${fmtStamp(item.mtime)}`, { icon: 'refresh' });
   });
@@ -3885,7 +3976,7 @@ function renderSettings() {
       row('Built-in foods', `${COMMON_FOODS.length} common foods, including Canadian staples. Works offline.`, ok('Ready')),
       ...(canada() ? [row('Health Canada', `Canadian Nutrient File · ${cnfFoods ? fmt(cnfFoods.length) : 'about 5,700'} reference foods.`, cnfFoods ? ok('Loaded') : '<span class="muted small">Loads on first search</span>')] : []),
       row('Open Food Facts', `Branded products and barcodes worldwide${canada() ? ', Canada first' : ''}.`, ok('Online')),
-      row('USDA FoodData Central', hasDefaultKey && !S.settings.usdaKey ? 'Using the built-in API key.' : 'Paste your own key to override.', `<input class="input" id="stKey" placeholder="${hasDefaultKey ? 'Built-in key' : 'DEMO_KEY'}" value="${esc(S.settings.usdaKey)}" ${w}>`),
+      row('USDA FoodData Central', hasDefaultKey && !S.settings.usdaKey ? 'Using the key supplied to this installation.' : 'Add a USDA API key for reliable search. The public demo key has low limits.', `<input class="input" id="stKey" placeholder="${hasDefaultKey ? 'Installation key' : 'Your USDA API key'}" value="${esc(S.settings.usdaKey)}" ${w}>`),
     ])}
     ${group('Reminders', [
       row('Morning weigh-in', 'A notification if you haven’t weighed in yet.', `<div class="row"><input class="input" type="time" id="remWeighT" value="${S.settings.reminders.weigh.time}" style="width:110px"><button class="toggle ${S.settings.reminders.weigh.on ? 'on' : ''}" data-act="remToggle" data-r="weigh" aria-label="Morning weigh-in reminder"></button></div>`),
@@ -3924,7 +4015,8 @@ function renderSettings() {
         const d = await api.importData();
         if (!d) return;
         if (!d.log || !d.weights) throw new Error('Not a MacroTrack backup');
-        S = hydrate(d); S.onboarded = true; save(); applyTheme(); toast('Backup imported'); render(true);
+        await checkpointBeforeReplace();
+        replaceState({ ...d, onboarded: true }, { recover: true }); save(); toast('Backup imported');
       } catch (e) { toast('Import failed: ' + e.message, { icon: 'info' }); }
     },
     reset: () => {
@@ -3932,7 +4024,7 @@ function renderSettings() {
           <div style="font-weight:600;font-size:14px;margin-bottom:6px">Erase all MacroTrack data?</div>
           <div class="muted small" style="line-height:1.5">Your food log, weigh-ins, custom foods and settings will be permanently deleted from this computer. This can’t be undone.</div></div>
         <div class="modal-foot" style="justify-content:center"><button class="btn" data-close style="min-width:110px">Cancel</button><button class="btn btn-danger-solid" id="rsGo" style="min-width:110px">Erase</button></div>`, { size: 'small' });
-      $('#rsGo', m).onclick = () => { S = DEFAULT_STATE(); save(); closeModal(); route = 'dashboard'; applyTheme(); render(true); };
+      $('#rsGo', m).onclick = () => { replaceState(DEFAULT_STATE(), { recover: true }); save(); closeModal(); route = 'dashboard'; applyTheme(); render(true); };
     },
   };
 }
@@ -4052,18 +4144,20 @@ function renderOnboarding() {
 /* ---------------- boot ---------------- */
 (async function boot() {
   let loaded = null;
-  try { loaded = await api.load(); } catch { loaded = null; }
+  try { loaded = await api.load(); } catch (error) { loaded = { data: null, loadError: 'Your data could not be read. Saving is paused until you import or restore a valid backup. ' + error.message }; }
   const isEnvelope = loaded && typeof loaded === 'object' && ('data' in loaded || 'conflict' in loaded);
   try { S = hydrate(isEnvelope ? loaded.data : loaded); } catch { S = DEFAULT_STATE(); }
   try { syncState = await api.sync.status(); } catch { syncState = { enabled: false }; }
   try { syncCandidates = await api.sync.detect(); } catch { syncCandidates = []; }
   if (api.sync && api.sync.onRemote) api.sync.onRemote((s) => handleRemoteChange(s));
   try { hasDefaultKey = api.hasDefaultUsdaKey ? await api.hasDefaultUsdaKey() : false; } catch { hasDefaultKey = false; }
+  dataLoadFailed = !!loaded?.loadError;
   dataVer++;
   for (const food of COMMON_FOODS) applyEnrichment(food);
   applyTheme();
   try { await document.fonts.ready; } catch { /* ignore */ }
   render(true);
+  if (dataLoadFailed) { S.onboarded = true; route = 'settings'; render(true); alert(loaded.loadError); }
   if (S.onboarded && canada()) setTimeout(loadCnf, 1500);
   if (S.onboarded) setTimeout(() => runBackfill().catch(() => {}), 4000);
   setSyncIndicator();

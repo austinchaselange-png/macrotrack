@@ -1,11 +1,36 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
+const { createStore, writeAtomic } = require('./storage');
+const { validateState } = require('./state-validation');
+const Nutrition = require('./nutrition-core');
+
+// Keep the installed application identity, profile and existing sync namespace.
+app.setName('MacroTrack');
+const testProfile = process.env.MACROTRACK_USER_DATA;
+if (testProfile && !path.isAbsolute(testProfile)) throw new Error('MACROTRACK_USER_DATA must be an absolute path');
+app.setPath('userData', testProfile || path.join(app.getPath('appData'), 'MacroTrack'));
+if (!app.requestSingleInstanceLock()) app.quit();
+app.on('second-instance', () => {
+  const win = BrowserWindow.getAllWindows()[0];
+  if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+});
+const rendererURL = pathToFileURL(path.join(__dirname, 'renderer', 'index.html')).href;
+const trusted = (event) => event.senderFrame && event.senderFrame.url === rendererURL && event.senderFrame === event.sender.mainFrame;
+const handle = (name, fn) => ipcMain.handle(name, (event, ...args) => {
+  if (!trusted(event)) throw new Error('Untrusted application frame');
+  return fn(event, ...args);
+});
+const openExternal = (url) => {
+  try { const u = new URL(url); if (['https:', 'http:', 'mailto:'].includes(u.protocol)) return shell.openExternal(u.href).catch(() => {}); } catch {}
+};
 
 const DATA_FILE = () => path.join(app.getPath('userData'), 'macrotrack-data.json');
 const UA = 'MacroTrack-Desktop/1.0 (personal nutrition tracker)';
-// Owner-supplied USDA FoodData Central key; a key saved in Settings takes precedence.
-const DEFAULT_USDA_KEY = 'nfq6YX8qkwYetpEWCrLPIfP17QxhLq9nPuIgVINa';
+// A user-supplied key in Settings takes precedence. An environment key is useful
+// for development; packaged builds contain no shared credential.
+const DEFAULT_USDA_KEY = process.env.MACROTRACK_USDA_KEY || '';
 
 const BG = { dark: '#1e1e1e', light: '#f5f5f7' };
 
@@ -25,6 +50,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
   win.once('ready-to-show', () => win.show());
@@ -32,9 +58,13 @@ function createWindow() {
     if (!win.isDestroyed()) win.webContents.send('win:state', { focused: win.isFocused(), maximized: win.isMaximized() });
   };
   for (const ev of ['focus', 'blur', 'maximize', 'unmaximize']) win.on(ev, sendState);
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url !== rendererURL) { event.preventDefault(); openExternal(url); }
+  });
+  win.webContents.on('will-attach-webview', (event) => event.preventDefault());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openExternal(url);
     return { action: 'deny' };
   });
 }
@@ -44,9 +74,11 @@ if (process.platform === 'win32') app.setAppUserModelId('com.macrotrack.desktop'
 
 app.whenReady().then(() => {
   // Camera (barcode scanning) and notifications (reminders) are the only permissions the app uses.
-  const allowed = new Set(['media', 'notifications']);
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(allowed.has(permission)));
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+  const permissionOK = (wc, permission, details = {}) => wc && wc.getURL() === rendererURL &&
+    (permission === 'notifications' || (permission === 'media' &&
+      details.mediaType !== 'audio' && !(details.mediaTypes || []).includes('audio')));
+  session.defaultSession.setPermissionRequestHandler((wc, permission, cb, details) => cb(Boolean(permissionOK(wc, permission, details))));
+  session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) => Boolean(permissionOK(wc, permission, details)));
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -56,233 +88,84 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-ipcMain.handle('ui:theme', (e, theme) => {
+handle('ui:theme', (e, theme) => {
   const win = BrowserWindow.fromWebContents(e.sender);
   if (win) win.setBackgroundColor(theme === 'light' ? BG.light : BG.dark);
 });
 ipcMain.on('win:ctl', (e, action) => {
   const win = BrowserWindow.fromWebContents(e.sender);
-  if (!win) return;
+  if (!trusted(e) || !win) return;
   if (action === 'close') win.close();
   else if (action === 'min') win.minimize();
   else if (action === 'max') (win.isMaximized() ? win.unmaximize() : win.maximize());
 });
-ipcMain.handle('usda:hasDefaultKey', () => Boolean(DEFAULT_USDA_KEY));
+handle('usda:hasDefaultKey', () => Boolean(DEFAULT_USDA_KEY));
 
-/* ---------------- persistence & cloud sync ----------------
-   The working copy always lives in userData. When a sync folder is chosen (e.g. Google Drive for
-   desktop's "My Drive"), every save is mirrored to <folder>/MacroTrack/, where Drive uploads it.
-   Each save is stamped with savedAt + the device that wrote it, so edits made on another computer
-   are detected instead of silently overwritten. Daily backups are kept locally and in the cloud. */
+/* ---------------- persistence & cloud sync ---------------- */
 const os = require('os');
-const CONFIG_FILE = () => path.join(app.getPath('userData'), 'macrotrack-config.json');
-const LOCAL_BACKUPS = () => path.join(app.getPath('userData'), 'backups');
-let cfg = null;
-function config() {
-  if (!cfg) {
-    try { cfg = JSON.parse(fs.readFileSync(CONFIG_FILE(), 'utf8')); } catch { cfg = {}; }
-    if (!cfg.deviceId) { cfg.deviceId = Math.random().toString(36).slice(2, 12); saveConfig(); }
-  }
-  return cfg;
-}
-function saveConfig() { writeAtomic(CONFIG_FILE(), JSON.stringify(cfg)); }
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
-}
-const readJSON = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
-const cloudDir = () => (config().syncDir ? path.join(config().syncDir, 'MacroTrack') : null);
-const cloudFile = () => (cloudDir() ? path.join(cloudDir(), 'macrotrack-data.json') : null);
-const providerOf = (dir) => (/my drive|google ?drive/i.test(dir) ? 'Google Drive' : /onedrive/i.test(dir) ? 'OneDrive' : /dropbox/i.test(dir) ? 'Dropbox' : 'Folder');
-const summarize = (d) => (d ? { savedAt: d.savedAt || 0, device: d.savedByName || 'Unknown device', days: Object.keys(d.log || {}).length, weighIns: Object.keys(d.weights || {}).length } : null);
-
-function syncStatus() {
-  const c = config();
-  if (!c.syncDir) return { enabled: false, device: os.hostname() };
-  return { enabled: true, dir: c.syncDir, folder: cloudDir(), provider: providerOf(c.syncDir), available: fs.existsSync(c.syncDir), lastSyncAt: c.lastSyncAt || null, error: c.lastError || null, device: os.hostname() };
-}
-
-function backupInto(dir, text, keep, stamp = new Date().toISOString().slice(0, 10)) {
-  const file = path.join(dir, `macrotrack-${stamp}.json`);
-  if (!fs.existsSync(file)) {
-    writeAtomic(file, text);
-    const all = fs.readdirSync(dir).filter((f) => /^macrotrack-.*\.json$/.test(f)).sort();
-    for (const f of all.slice(0, Math.max(0, all.length - keep))) fs.rmSync(path.join(dir, f), { force: true });
-  }
-}
-
-/** Keep this computer's copy before a cloud copy replaces it, so nothing is ever lost silently. */
-function backupBeforeReplace(local) {
-  if (!local) return;
-  const d = new Date();
-  const p2 = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}-before-sync`;
-  try { backupInto(LOCAL_BACKUPS(), JSON.stringify(local), 30, stamp); } catch { /* best-effort */ }
-}
-
-let mainWin = null;
+const store = createStore({ userDir: app.getPath('userData'), hostname: os.hostname(), namespace: 'MacroTrack' });
+let mainWin = null, watching = null;
 app.on('browser-window-created', (_e, w) => { mainWin = w; });
-let watching = null;
 function watchCloud() {
   if (watching) { fs.unwatchFile(watching); watching = null; }
-  const file = cloudFile();
+  const file = store.cloudFile();
   if (!file) return;
   watching = file;
-  fs.watchFile(file, { interval: 4000 }, (cur) => {
-    const c = config();
-    if (!cur.mtimeMs || cur.mtimeMs === c.lastWriteMtime) return; // our own write
-    const remote = readJSON(file);
-    if (!remote || remote.savedBy === c.deviceId || (remote.savedAt || 0) <= (c.lastSyncedVersion || 0)) return;
-    if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('sync:remote', summarize(remote));
+  fs.watchFile(file, { interval: 4000 }, () => {
+    const summary = store.remoteChange();
+    if (summary && mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('sync:remote', summary);
   });
 }
-app.whenReady().then(() => { if (config().syncDir) watchCloud(); });
-
-ipcMain.handle('data:load', () => {
-  const c = config();
-  const local = readJSON(DATA_FILE());
-  const cloud = cloudFile() ? readJSON(cloudFile()) : null;
-  if (!cloud || !local) return { data: local || cloud, source: local ? 'local' : cloud ? 'cloud' : 'none' };
-  const lt = local.savedAt || 0, ct = cloud.savedAt || 0, last = c.lastSyncedVersion || 0;
-  if (ct <= lt) return { data: local, source: 'local' };
-  if (lt > last && ct > last && cloud.savedBy !== c.deviceId) return { data: local, conflict: { local: summarize(local), cloud: summarize(cloud) } };
-  backupBeforeReplace(local);
-  c.lastSyncedVersion = ct; saveConfig();
-  return { data: cloud, source: 'cloud' };
+app.whenReady().then(() => { if (store.config().syncDir) watchCloud(); });
+handle('data:load', () => store.load());
+handle('data:save', (_e, data, options) => store.save(data, { replace: options?.replace === true }));
+// The final local commit completes before Chromium is allowed to unload the window.
+ipcMain.on('data:flush', (event, data, options) => {
+  try {
+    if (!trusted(event)) throw new Error('Untrusted application frame');
+    event.returnValue = { ok: true, status: store.save(data, { replace: options?.replace === true }) };
+  } catch (error) { event.returnValue = { ok: false, error: error.message }; }
 });
-
-ipcMain.handle('data:save', (_e, data) => {
-  const c = config();
-  data.savedAt = Date.now();
-  data.savedBy = c.deviceId;
-  data.savedByName = os.hostname();
-  const text = JSON.stringify(data);
-  writeAtomic(DATA_FILE(), text);
-  try { backupInto(LOCAL_BACKUPS(), text, 30); } catch { /* backups are best-effort */ }
-  const file = cloudFile();
-  if (file) {
-    try {
-      if (!fs.existsSync(c.syncDir)) throw new Error('Sync folder is unavailable');
-      // Don't overwrite changes another computer made since we last synced.
-      if (fs.existsSync(file) && fs.statSync(file).mtimeMs !== c.lastWriteMtime) {
-        const remote = readJSON(file);
-        if (remote && remote.savedBy !== c.deviceId && (remote.savedAt || 0) > (c.lastSyncedVersion || 0)) {
-          c.lastError = 'Changes from another computer are waiting';
-          saveConfig();
-          return { ...syncStatus(), savedAt: data.savedAt, remote: summarize(remote) };
-        }
-      }
-      writeAtomic(file, text);
-      c.lastWriteMtime = fs.statSync(file).mtimeMs;
-      backupInto(path.join(cloudDir(), 'Backups'), text, 30);
-      c.lastSyncAt = Date.now();
-      c.lastSyncedVersion = data.savedAt;
-      c.lastError = null;
-    } catch (err) {
-      c.lastError = err.message;
-    }
-    saveConfig();
-  }
-  return { ...syncStatus(), savedAt: data.savedAt };
-});
-
-ipcMain.handle('sync:status', () => syncStatus());
-ipcMain.handle('sync:detect', () => {
+handle('sync:status', () => store.status());
+handle('sync:detect', () => {
   const out = [];
   for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
     const p = `${letter}:\\My Drive`;
-    try { if (fs.existsSync(p)) out.push({ provider: 'Google Drive', path: p }); } catch { /* drive not ready */ }
+    try { if (fs.existsSync(p)) out.push({ provider: 'Google Drive', path: p }); } catch {}
   }
-  const home = os.homedir();
-  for (const [prov, p] of [['Google Drive', path.join(home, 'Google Drive')], ['Google Drive', path.join(home, 'My Drive')], ['OneDrive', process.env.OneDrive], ['Dropbox', path.join(home, 'Dropbox')]]) {
-    if (p && fs.existsSync(p) && !out.some((x) => x.path === p)) out.push({ provider: prov, path: p });
+  for (const [provider, p] of [['Google Drive', path.join(os.homedir(), 'Google Drive')], ['Google Drive', path.join(os.homedir(), 'My Drive')], ['OneDrive', process.env.OneDrive], ['Dropbox', path.join(os.homedir(), 'Dropbox')]]) {
+    if (p && fs.existsSync(p) && !out.some((x) => x.path === p)) out.push({ provider, path: p });
   }
   return out;
 });
-ipcMain.handle('sync:choose', async () => {
-  const r = await dialog.showOpenDialog({ title: 'Choose a sync folder', properties: ['openDirectory', 'createDirectory'] });
+handle('sync:choose', async () => {
+  const r = await dialog.showOpenDialog({ title: 'Choose a sync folder', properties: ['openDirectory'] });
   return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
 });
-/** Turn on sync. Returns cloud data summary if a newer copy already exists there. */
-ipcMain.handle('sync:enable', (_e, dir) => {
-  const c = config();
-  c.syncDir = dir;
-  c.lastSyncedVersion = 0;
-  c.lastWriteMtime = 0;
-  c.lastError = null;
-  fs.mkdirSync(path.join(dir, 'MacroTrack'), { recursive: true });
-  saveConfig();
-  watchCloud();
-  const cloud = readJSON(cloudFile());
-  const local = readJSON(DATA_FILE());
-  return { status: syncStatus(), cloud: summarize(cloud), local: summarize(local), cloudNewer: !!cloud && (cloud.savedAt || 0) > ((local && local.savedAt) || 0) };
+handle('sync:enable', (_e, dir) => { const result = store.enable(dir); watchCloud(); return result; });
+handle('sync:disable', () => { const result = store.disable(); watchCloud(); return result; });
+handle('sync:pull', () => store.pull());
+handle('sync:keepLocal', () => store.keepLocal());
+handle('sync:backups', () => store.backups());
+handle('sync:readBackup', (_e, file) => store.readBackup(file));
+handle('sync:backupNow', () => store.backupNow());
+handle('sync:openFolder', () => {
+  const dir = store.cloudDir() && fs.existsSync(store.cloudDir()) ? store.cloudDir() : store.backupDir;
+  fs.mkdirSync(dir, { recursive: true });
+  return shell.openPath(dir);
 });
-ipcMain.handle('sync:disable', () => {
-  const c = config();
-  if (watching) { fs.unwatchFile(watching); watching = null; }
-  c.syncDir = null;
-  saveConfig();
-  return syncStatus();
-});
-/** Take the cloud copy (another computer's changes). */
-ipcMain.handle('sync:pull', () => {
-  const c = config();
-  const cloud = cloudFile() && readJSON(cloudFile());
-  if (!cloud) return null;
-  backupBeforeReplace(readJSON(DATA_FILE()));
-  c.lastSyncedVersion = cloud.savedAt || Date.now();
-  c.lastWriteMtime = fs.statSync(cloudFile()).mtimeMs;
-  c.lastError = null;
-  saveConfig();
-  writeAtomic(DATA_FILE(), JSON.stringify(cloud));
-  return cloud;
-});
-/** Keep this computer's copy: next save overwrites the cloud one. */
-ipcMain.handle('sync:keepLocal', () => {
-  const c = config();
-  const cloud = cloudFile() && readJSON(cloudFile());
-  c.lastSyncedVersion = Math.max(c.lastSyncedVersion || 0, (cloud && cloud.savedAt) || 0);
-  c.lastWriteMtime = cloudFile() && fs.existsSync(cloudFile()) ? fs.statSync(cloudFile()).mtimeMs : 0;
-  c.lastError = null;
-  saveConfig();
-  return true;
-});
-ipcMain.handle('sync:backups', () => {
-  const list = [];
-  for (const [where, dir] of [['This computer', LOCAL_BACKUPS()], ['Cloud', cloudDir() && path.join(cloudDir(), 'Backups')]]) {
-    if (!dir || !fs.existsSync(dir)) continue;
-    for (const f of fs.readdirSync(dir).filter((x) => /^macrotrack-.*\.json$/.test(x))) {
-      const st = fs.statSync(path.join(dir, f));
-      list.push({ where, file: path.join(dir, f), name: f, size: st.size, mtime: st.mtimeMs });
-    }
-  }
-  return list.sort((a, b) => b.mtime - a.mtime);
-});
-ipcMain.handle('sync:readBackup', (_e, file) => {
-  const ok = [LOCAL_BACKUPS(), cloudDir() && path.join(cloudDir(), 'Backups')].filter(Boolean).some((d) => path.resolve(file).startsWith(path.resolve(d)));
-  return ok ? readJSON(file) : null;
-});
-ipcMain.handle('sync:backupNow', () => {
-  const text = fs.readFileSync(DATA_FILE(), 'utf8');
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  backupInto(LOCAL_BACKUPS(), text, 40, stamp);
-  if (cloudDir() && fs.existsSync(config().syncDir)) backupInto(path.join(cloudDir(), 'Backups'), text, 60, stamp);
-  return true;
-});
-ipcMain.handle('sync:openFolder', () => shell.openPath(cloudDir() && fs.existsSync(cloudDir()) ? cloudDir() : LOCAL_BACKUPS()));
 
 /* profile photo: pick an image file and return it as a data URL (renderer resizes it) */
-ipcMain.handle('profile:pickPhoto', async () => {
+handle('profile:pickPhoto', async () => {
   const r = await dialog.showOpenDialog({ title: 'Choose a profile photo', properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }] });
   if (r.canceled || !r.filePaths.length) return null;
   const file = r.filePaths[0];
+  if (fs.statSync(file).size > 20 * 1024 * 1024) throw new Error('Choose a photo smaller than 20 MB');
   const ext = path.extname(file).slice(1).toLowerCase().replace('jpg', 'jpeg');
   return `data:image/${ext};base64,${fs.readFileSync(file).toString('base64')}`;
 });
 
-ipcMain.handle('data:export', async (_e, data) => {
+handle('data:export', async (_e, data) => {
   const { canceled, filePath } = await dialog.showSaveDialog({
     title: 'Export MacroTrack data',
     defaultPath: `macrotrack-backup-${new Date().toISOString().slice(0, 10)}.json`,
@@ -293,7 +176,7 @@ ipcMain.handle('data:export', async (_e, data) => {
   return true;
 });
 
-ipcMain.handle('data:exportText', async (_e, defaultName, text) => {
+handle('data:exportText', async (_e, defaultName, text) => {
   const { canceled, filePath } = await dialog.showSaveDialog({
     title: 'Export',
     defaultPath: defaultName,
@@ -304,14 +187,14 @@ ipcMain.handle('data:exportText', async (_e, defaultName, text) => {
   return true;
 });
 
-ipcMain.handle('data:import', async () => {
+handle('data:import', async () => {
   const { canceled, filePaths } = await dialog.showOpenDialog({
     title: 'Import MacroTrack data',
     filters: [{ name: 'JSON', extensions: ['json'] }],
     properties: ['openFile'],
   });
   if (canceled || !filePaths.length) return null;
-  return JSON.parse(fs.readFileSync(filePaths[0], 'utf8'));
+  return validateState(JSON.parse(fs.readFileSync(filePaths[0], 'utf8')));
 });
 
 /* ---------------- networking ---------------- */
@@ -337,7 +220,7 @@ const num = (v) => {
 const round1 = (n) => Math.round(n * 10) / 10;
 
 /* ---- Open Food Facts ---- */
-const OFF_FIELDS = 'code,product_name,product_name_en,product_name_fr,generic_name,brands,nutriments,serving_size,serving_quantity,quantity,countries_tags,allergens_tags';
+const OFF_FIELDS = 'code,product_name,product_name_en,product_name_fr,generic_name,brands,nutriments,serving_size,serving_quantity,serving_quantity_unit,quantity,countries_tags,allergens_tags';
 const OFF_ALLERGENS = {
   dairy: ['en:milk'], gluten: ['en:gluten'], eggs: ['en:eggs'], peanuts: ['en:peanuts'], treenuts: ['en:nuts'],
   soy: ['en:soybeans'], fish: ['en:fish'], shellfish: ['en:crustaceans', 'en:molluscs'], sesame: ['en:sesame-seeds'],
@@ -356,7 +239,7 @@ function offNutrients(raw, kcal) {
   for (const [k, [name, factor]] of Object.entries(OFF_MAP)) {
     let v = raw[`${name}_100g`];
     if (v == null && k === 'fol') v = raw['folates_100g'];
-    if (v == null || v === '' || !Number.isFinite(num(v))) continue;
+    if (v == null || v === '' || !Number.isFinite(typeof v === 'string' ? Number(v) : v)) continue;
     out[k] = num(v) * factor;
   }
   // Products often report salt but not sodium (salt = sodium × 2.5).
@@ -367,9 +250,10 @@ function offNutrients(raw, kcal) {
 
 function normalizeOFF(p) {
   if (!p) return null;
+  if (!Nutrition.validGtin(p.code)) return null;
   const n = p.nutriments || {};
-  let kcal = num(n['energy-kcal_100g']);
-  if (!kcal && n['energy_100g']) kcal = num(n['energy_100g']) / 4.184;
+  let kcal = n['energy-kcal_100g'] == null ? NaN : Number(n['energy-kcal_100g']);
+  if (!Number.isFinite(kcal) && n['energy_100g'] != null) kcal = Number(n['energy_100g']) / 4.184;
   const name = (p.product_name_en || p.product_name || p.product_name_fr || p.generic_name || '').trim();
   if (!name) return null;
   const brand = Array.isArray(p.brands) ? p.brands[0] : (p.brands || '').split(',')[0].trim();
@@ -382,18 +266,28 @@ function normalizeOFF(p) {
       if (per100 > 0 && perServ > 0) { sq = Math.round((perServ / per100) * 1000) / 10; break; }
     }
   }
-  if (sq > 0) servings.push({ label: p.serving_size ? `serving (${p.serving_size})` : `serving (${sq} g)`, g: sq });
+  const servingUnit = String(p.serving_quantity_unit || (/\bml\b/i.test(p.serving_size || '') ? 'ml' : 'g')).toLowerCase();
+  const servingMass = Nutrition.massInGrams(sq, servingUnit);
+  if (servingMass) servings.push({ label: p.serving_size ? `serving (${p.serving_size})` : `serving (${sq} ${servingUnit})`, g: servingMass });
   servings.push({ label: 'g', g: 1 });
   servings.push({ label: 'oz', g: 28.3495 });
+  const nutrients = offNutrients(n, Number.isFinite(kcal) ? kcal : 0);
+  const energy = Nutrition.resolveEnergy(kcal, nutrients);
+  nutrients.kcal = energy.kcal;
   const food = {
     id: 'off:' + p.code,
     source: 'off',
     name,
     brand: brand || '',
     barcode: p.code || '',
-    n: offNutrients(n, kcal),
+    n: nutrients,
     servings,
     ca: Array.isArray(p.countries_tags) && p.countries_tags.includes('en:canada'),
+    packageSize: p.quantity || '',
+    retrievedAt: Date.now(),
+    energyEstimated: energy.estimated,
+    energyInconsistent: energy.inconsistent,
+    servingWarning: sq > 0 && !servingMass ? `Source serving is ${sq} ${servingUnit}; its gram weight is unknown.` : '',
   };
   if (!food.n.kcal && !food.n.p && !food.n.c && !food.n.f) return null;
   const tags = Array.isArray(p.allergens_tags) ? p.allergens_tags : [];
@@ -404,11 +298,13 @@ function normalizeOFF(p) {
   return food;
 }
 
-ipcMain.handle('off:barcode', async (_e, code) => {
+handle('off:barcode', async (_e, code) => {
   const clean = String(code).replace(/\D/g, '');
+  if (!Nutrition.validGtin(clean)) return null;
   const data = await getJSON(`https://world.openfoodfacts.org/api/v2/product/${clean}.json?fields=${OFF_FIELDS}`);
   if (data.status !== 1 || !data.product) return null;
-  return normalizeOFF({ ...data.product, code: data.product.code || clean });
+  const found = data.product.code || clean;
+  return Nutrition.sameGtin(found, clean) ? normalizeOFF({ ...data.product, code: found }) : null;
 });
 
 async function offSearchOnce(q, canadaOnly) {
@@ -417,7 +313,7 @@ async function offSearchOnce(q, canadaOnly) {
   return (data.hits || []).map(normalizeOFF).filter(Boolean);
 }
 
-ipcMain.handle('off:search', async (_e, q, region) => {
+handle('off:search', async (_e, q, region) => {
   if (region === 'ca') {
     // Canadian products first, then the rest of the world (deduped).
     const [ca, world] = await Promise.allSettled([offSearchOnce(q, true), offSearchOnce(q, false)]);
@@ -497,9 +393,10 @@ function srExtras(byId, n) {
 /* ---- USDA FoodData Central ---- */
 function usdaServings(f) {
   const servings = [];
-  if (f.servingSize && /^(g|grm|ml|mlt)$/i.test(f.servingSizeUnit || '')) {
-    const label = f.householdServingFullText ? `serving (${f.householdServingFullText})` : `serving (${f.servingSize}${f.servingSizeUnit.toLowerCase().startsWith('m') ? 'ml' : 'g'})`;
-    servings.push({ label, g: num(f.servingSize) });
+  const servingMass = Nutrition.massInGrams(f.servingSize, f.servingSizeUnit);
+  if (servingMass) {
+    const label = f.householdServingFullText ? `serving (${f.householdServingFullText})` : `serving (${f.servingSize} ${f.servingSizeUnit})`;
+    servings.push({ label, g: servingMass });
   }
   for (const m of f.foodMeasures || []) {
     if (m.gramWeight > 0 && m.disseminationText && !/quantity not specified/i.test(m.disseminationText)) servings.push({ label: m.disseminationText, g: num(m.gramWeight) });
@@ -521,6 +418,10 @@ function normalizeUSDA(f) {
     if (id != null && val != null && byId[id] == null) byId[id] = num(val);
   }
   const cleanName = (f.description || '').replace(/\s+/g, ' ').trim();
+  const n = mapNutrients(byId, FDC, fdcExtras);
+  const reported = n.kcal > 0 ? n.kcal : NaN;
+  const energy = Nutrition.resolveEnergy(reported, n);
+  n.kcal = energy.kcal;
   return {
     id: 'usda:' + f.fdcId,
     source: 'usda',
@@ -528,8 +429,13 @@ function normalizeUSDA(f) {
     name: f.dataType === 'Branded' ? cleanName.toLowerCase().replace(/\b\w/g, (ch) => ch.toUpperCase()) : cleanName,
     brand: f.brandName || f.brandOwner || '',
     barcode: f.gtinUpc || '',
-    n: mapNutrients(byId, FDC, fdcExtras),
+    n,
     servings: usdaServings(f),
+    packageSize: f.packageWeight || '',
+    retrievedAt: Date.now(),
+    energyEstimated: energy.estimated,
+    energyInconsistent: energy.inconsistent,
+    servingWarning: /^(ml|mlt)$/i.test(f.servingSizeUnit || '') ? 'The source lists a volume serving without a gram weight.' : '',
   };
 }
 
@@ -550,7 +456,7 @@ function usdaUrl(key, q, dataTypes, size = 30) {
   return `https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key || DEFAULT_USDA_KEY || 'DEMO_KEY')}&query=${encodeURIComponent(q)}&pageSize=${size}&dataType=${dt}`;
 }
 
-ipcMain.handle('usda:search', async (_e, q, key) => {
+handle('usda:search', async (_e, q, key) => {
   // Query generic and branded separately so brand listings don't crowd out plain foods.
   // (USDA returns 400 when Survey is combined with other generic types, so it gets its own request.)
   const parts = await Promise.allSettled([
@@ -564,13 +470,13 @@ ipcMain.handle('usda:search', async (_e, q, key) => {
 });
 
 // Full nutrient profile for one food (used to fill in older log entries).
-ipcMain.handle('usda:food', async (_e, fdcId, key) => {
+handle('usda:food', async (_e, fdcId, key) => {
   const d = await getJSON(`https://api.nal.usda.gov/fdc/v1/food/${encodeURIComponent(fdcId)}?format=abridged&api_key=${encodeURIComponent(key || DEFAULT_USDA_KEY || 'DEMO_KEY')}`, 12000);
   return normalizeUSDAAbridged(d);
 });
 
 // Generic (non-branded) matches, used to attach micronutrients to built-in foods.
-ipcMain.handle('usda:generic', async (_e, q, key) => {
+handle('usda:generic', async (_e, q, key) => {
   const parts = await Promise.allSettled([
     getJSON(usdaUrl(key, q, ['Foundation', 'SR Legacy'], 8)),
     getJSON(usdaUrl(key, q, ['Survey (FNDDS)'], 5)),
@@ -579,11 +485,11 @@ ipcMain.handle('usda:generic', async (_e, q, key) => {
   return parts.flatMap((p) => p.value?.foods || []).map(normalizeUSDA);
 });
 
-ipcMain.handle('usda:barcode', async (_e, code, key) => {
+handle('usda:barcode', async (_e, code, key) => {
   const clean = String(code).replace(/\D/g, '');
+  if (!Nutrition.validGtin(clean)) return null;
   const data = await getJSON(usdaUrl(key, clean, ['Branded'], 10));
-  const strip = (s) => String(s || '').replace(/^0+/, '');
-  const hit = (data.foods || []).find((f) => strip(f.gtinUpc) === strip(clean));
+  const hit = (data.foods || []).find((f) => Nutrition.sameGtin(f.gtinUpc, clean));
   return hit ? normalizeUSDA(hit) : null;
 });
 
@@ -592,7 +498,7 @@ const CNF = 'https://food-nutrition.canada.ca/api/canadian-nutrient-file';
 const CNF_CACHE = () => path.join(app.getPath('userData'), 'cnf-foods.json');
 let cnfList = null;
 
-ipcMain.handle('cnf:list', async () => {
+handle('cnf:list', async () => {
   if (cnfList) return cnfList;
   let cached = null;
   try { cached = JSON.parse(fs.readFileSync(CNF_CACHE(), 'utf8')); } catch { /* none yet */ }
@@ -612,7 +518,7 @@ ipcMain.handle('cnf:list', async () => {
   return cnfList;
 });
 
-ipcMain.handle('cnf:food', async (_e, id, name) => {
+handle('cnf:food', async (_e, id, name) => {
   const [nutr, serv] = await Promise.all([
     getJSON(`${CNF}/nutrientamount/?id=${id}&type=json&lang=en`, 15000),
     getJSON(`${CNF}/servingsize/?id=${id}&type=json&lang=en`, 15000).catch(() => []),
