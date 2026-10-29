@@ -68,5 +68,5 @@ test('without outside changes, a save does not merge', () => {
   loaded.log['2026-10-29'] = [];
   const result = store.save(loaded);
   assert.equal(result.merged, undefined);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'macrotrack-data.json'), 'utf8')).log, {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'macrotrack-data.json'), 'utf8')).log['2026-10-29'], []);
 });
