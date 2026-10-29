@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; font-src 'self'" />
+  <title>MacroTrack</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="side-top drag">
+        <div class="side-brand">
+          <img src="../assets/icon.png" alt="" width="22" height="22">
+          <span>MacroTrack</span>
+        </div>
+      </div>
+      <nav id="nav"><div class="nav-sel" id="navSel"></div><div id="navItems"></div></nav>
+      <div class="side-glance" id="sideGlance"></div>
+<div class="sidebar-foot" id="sideCard"></div>
+    </aside>
+    <div class="content">
+      <header class="toolbar drag" id="toolbar">
+        <div class="tb-title" id="tbTitle"></div>
+        <div class="spacer"></div>
+        <div class="tb-tools no-drag">
+          <button class="tb-btn sync-ind hidden" id="syncInd"></button>
+          <button class="search-field" id="cmdPill" title="Search foods (Ctrl+K)">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <span>Search</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <span class="tb-sep"></span>
+          <div id="tbRight" class="row" style="gap:2px"></div>
+        </div>
+        <!-- macOS traffic lights, placed where Windows puts its caption buttons (close at the far right) -->
+        <div class="traffic no-drag" id="traffic">
+          <button class="tl tl-min" data-ctl="min" title="Minimize"><svg viewBox="0 0 12 12"><path d="M3 6h6"/></svg></button>
+          <button class="tl tl-max" data-ctl="max" title="Zoom"><svg viewBox="0 0 12 12"><path d="M3.6 8.4V4.6l3.8 3.8zM8.4 3.6v3.8L4.6 3.6z" class="fill"/></svg></button>
+          <button class="tl tl-close" data-ctl="close" title="Close"><svg viewBox="0 0 12 12"><path d="M3.5 3.5l5 5M8.5 3.5l-5 5"/></svg></button>
+        </div>
+      </header>
+      <main class="main" id="main"></main>
+    </div>
+  </div>
+  <div class="toast-wrap" id="toasts"></div>
+
+  <script src="foods.js"></script>
+  <script src="charts.js"></script>
+  <script src="vendor/zxing.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
